@@ -1,5 +1,7 @@
 .DS_Store 
 .vscode
+.codex
+.claude
 .env
 _build
 
@@ -17,3 +19,8 @@ tmp
 
 docker-compose/data
 docker-compose/etc
+
+.gocache
+.agents/
+chrome-extension/node_modules
+chrome-extension/dist

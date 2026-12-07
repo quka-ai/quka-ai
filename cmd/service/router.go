@@ -103,6 +103,9 @@ func setupHttpRouter(s *handler.HttpSrv) {
 	spaceLimit := GetSpaceLimitBuilder(s.Core)
 	aiLimit := GetAILimitBuilder(s.Core)
 
+	// panic recovery middleware 必须在所有其他中间件之前
+	s.Engine.Use(middleware.PanicRecovery())
+
 	s.Engine.Use(middleware.Cors)
 	s.Engine.LoadHTMLGlob("./tpls/*")
 	s.Engine.GET("/s/k/:token", s.BuildKnowledgeSharePage)
@@ -134,6 +137,13 @@ func setupHttpRouter(s *handler.HttpSrv) {
 			share.GET("/session/:token", s.GetSessionByShareToken)
 			share.GET("/podcast/:token", s.GetPodcastByShareToken)
 			share.POST("/copy/knowledge", middleware.Authorization(s.Core), middleware.PaymentRequired, s.CopyKnowledge)
+		}
+
+		llmGateway := apiV1.Group("/llm-gateway/v1")
+		llmGateway.Use(middleware.LLMGatewayAuthorization(s.Core), middleware.LLMGatewayPaymentRequired())
+		{
+			llmGateway.GET("/models", s.LLMGatewayModels)
+			llmGateway.POST("/chat/completions", aiLimit("llm_gateway", core.WithLimit(30), core.WithRange(time.Hour)), s.LLMGatewayChatCompletions)
 		}
 
 		authed := apiV1.Group("")
@@ -225,6 +235,35 @@ func setupHttpRouter(s *handler.HttpSrv) {
 				editScope.PUT("", aiLimit("create_knowledge"), s.UpdateKnowledge)
 				editScope.DELETE("", s.DeleteKnowledge)
 			}
+		}
+
+		memory := authed.Group("/:spaceid/memory")
+		{
+			viewScope := memory.Group("")
+			{
+				viewScope.Use(middleware.VerifySpaceIDPermission(s.Core, srv.PermissionView))
+				viewScope.POST("/recall", spaceLimit("knowledge_list"), s.RecallMemory)
+				viewScope.POST("/get", spaceLimit("knowledge_list"), s.GetMemory)
+				viewScope.POST("/hydrate", spaceLimit("knowledge_list"), s.HydrateMemory)
+				viewScope.POST("/pin", spaceLimit("knowledge_list"), s.PinMemory)
+			}
+
+			editScope := memory.Group("")
+			{
+				editScope.Use(middleware.VerifySpaceIDPermission(s.Core, srv.PermissionEdit), spaceLimit("knowledge_modify"))
+				editScope.POST("/remember", aiLimit("create_knowledge"), s.RememberMemory)
+				editScope.POST("/reflect", aiLimit("create_knowledge"), s.ReflectMemory)
+				editScope.POST("/update", aiLimit("create_knowledge"), s.UpdateMemory)
+				editScope.POST("/delete", aiLimit("create_knowledge"), s.DeleteMemory)
+			}
+		}
+
+		fixedPin := authed.Group("/:spaceid/fixed-pin")
+		{
+			fixedPin.Use(middleware.VerifySpaceIDPermission(s.Core, srv.PermissionView), userLimit("fixed_pin"))
+			fixedPin.GET("", s.GetFixedPin)
+			fixedPin.PUT("", s.UpsertFixedPin)
+			fixedPin.DELETE("", s.DeleteFixedPin)
 		}
 
 		rss := authed.Group("/:spaceid/rss")

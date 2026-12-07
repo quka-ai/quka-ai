@@ -3,6 +3,7 @@ package centrifuge
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/quka-ai/quka-ai/pkg/auth"
 	"github.com/quka-ai/quka-ai/pkg/types"
 	"github.com/quka-ai/quka-ai/pkg/types/protocol"
+	"github.com/quka-ai/quka-ai/pkg/utils"
 )
 
 type Author interface {
@@ -40,11 +42,34 @@ func NewSimpleJWTAuthHandler(store Author) *SimpleAuthHandler {
 // OnConnecting 处理连接认证 - 支持 auth token 和 access token 验证
 func (a *SimpleAuthHandler) OnConnecting(ctx context.Context, event centrifuge.ConnectEvent) (centrifuge.ConnectReply, error) {
 	slog.Info("WebSocket connection attempt",
-		slog.String("token", event.Token),
+		slog.String("token", utils.MaskString(event.Token, 6, 4)),
 		slog.Any("headers", event.Headers))
 
-	// 首先尝试从缓存中验证 auth token
+	if event.Headers["x-auth-type"] == "" && len(event.Data) > 0 {
+		slog.Debug("None headers in websocket connection request", slog.String("data", string(event.Data)))
+		var connectData struct {
+			AppID    string `json:"x-appid"`
+			AuthType string `json:"x-auth-type"`
+		}
+		if err := json.Unmarshal(event.Data, &connectData); err != nil {
+			slog.Debug("Failed to unmarshal connection data", slog.String("error", err.Error()), slog.String("data", string(event.Data)))
+			return centrifuge.ConnectReply{}, err
+		}
+
+		if event.Headers == nil {
+			event.Headers = make(map[string]string)
+		}
+
+		event.Headers["x-appid"] = connectData.AppID
+		event.Headers["x-auth-type"] = connectData.AuthType
+
+		slog.Debug("Parsed connection data from payload",
+			slog.String("appid", connectData.AppID),
+			slog.String("auth_type", connectData.AuthType))
+	}
+
 	if event.Headers["x-auth-type"] == "authorization" {
+		// 首先尝试从缓存中验证 auth token
 		tokenMeta, err := auth.ValidateTokenFromCache(ctx, event.Token, a.Store.Cache())
 		if err != nil {
 			slog.Debug("Auth token validation failed", slog.String("error", err.Error()))

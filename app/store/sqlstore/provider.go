@@ -42,6 +42,9 @@ type CoreRef struct {
 type Stores struct {
 	store.KnowledgeStore
 	store.KnowledgeChunkStore
+	store.MemoryStore
+	store.MemoryEdgeStore
+	store.MemoryBindingStore
 	store.VectorStore
 	store.AccessTokenStore
 	store.UserSpaceStore
@@ -51,6 +54,7 @@ type Stores struct {
 	store.UserStore
 	store.ChatSessionStore
 	store.ChatSessionPinStore
+	store.FixedPinStore
 	store.ChatMessageStore
 	store.ChatSummaryStore
 	store.ChatMessageExtStore
@@ -241,6 +245,18 @@ func (p *Provider) KnowledgeChunkStore() store.KnowledgeChunkStore {
 	return p.stores.KnowledgeChunkStore
 }
 
+func (p *Provider) MemoryStore() store.MemoryStore {
+	return p.stores.MemoryStore
+}
+
+func (p *Provider) MemoryEdgeStore() store.MemoryEdgeStore {
+	return p.stores.MemoryEdgeStore
+}
+
+func (p *Provider) MemoryBindingStore() store.MemoryBindingStore {
+	return p.stores.MemoryBindingStore
+}
+
 func (p *Provider) ChatSessionStore() store.ChatSessionStore {
 	return p.stores.ChatSessionStore
 }
@@ -275,6 +291,10 @@ func (p *Provider) JournalStore() store.JournalStore {
 
 func (p *Provider) ChatSessionPinStore() store.ChatSessionPinStore {
 	return p.stores.ChatSessionPinStore
+}
+
+func (p *Provider) FixedPinStore() store.FixedPinStore {
+	return p.stores.FixedPinStore
 }
 
 func (p *Provider) BulterTableStore() store.ButlerTableStore {

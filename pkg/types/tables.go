@@ -13,6 +13,9 @@ const TABLE_PREFIX = "quka_"
 const (
 	TABLE_KNOWLEDGE          = TableName("knowledge")
 	TABLE_KNOWLEDGE_CHUNK    = TableName("knowledge_chunk")
+	TABLE_MEMORY             = TableName("memory")
+	TABLE_MEMORY_EDGE        = TableName("memory_edge")
+	TABLE_MEMORY_BINDING     = TableName("memory_binding")
 	TABLE_VECTORS            = TableName("vectors")
 	TABLE_ACCESS_TOKEN       = TableName("access_token")
 	TABLE_USER_SPACE         = TableName("user_space")
@@ -22,6 +25,7 @@ const (
 	TABLE_USER               = TableName("user")
 	TABLE_CHAT_SESSION       = TableName("chat_session")
 	TABLE_CHAT_SESSION_PIN   = TableName("chat_session_pin")
+	TABLE_FIXED_PIN          = TableName("fixed_pin")
 	TABLE_CHAT_MESSAGE       = TableName("chat_message")
 	TABLE_CHAT_SUMMARY       = TableName("chat_summary")
 	TABLE_CHAT_MESSAGE_EXT   = TableName("chat_message_ext")

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/davidscottmills/goeditorjs"
+	"github.com/quka-ai/quka-ai/pkg/types"
 	"github.com/quka-ai/quka-ai/pkg/utils"
 	"github.com/samber/lo"
 )
@@ -33,8 +34,9 @@ func SetupGlobalEditorJS(staticDomain string) {
 }
 
 // ConvertEditorJSRawToMarkdown 将EditorJS原始数据转换为Markdown
-func ConvertEditorJSRawToMarkdown(blockString json.RawMessage) (string, error) {
-	return editorJSMarkdownEngine.GenerateMarkdownWithUnknownBlock(string(blockString))
+func ConvertEditorJSRawToMarkdown(blockString types.KnowledgeContent) (string, error) {
+	md, err := editorJSMarkdownEngine.GenerateMarkdownWithUnknownBlock(string(blockString))
+	return md, err
 }
 
 // RemoveFileBlockHost 移除块中文件的主机名
@@ -64,7 +66,7 @@ func RemoveFileBlockHost(blocks []goeditorjs.EditorJSBlock, bucketName string) [
 }
 
 // ConvertEditorJSBlocksToMarkdown 将EditorJS块转换为Markdown
-func ConvertEditorJSBlocksToMarkdown(blocks []goeditorjs.EditorJSBlock) (string, error) {
+func ConvertEditorJSBlocksToMarkdown(blocks []goeditorjs.EditorJSBlock) (types.KnowledgeContent, error) {
 	results := []string{}
 	for _, block := range blocks {
 		if generator, ok := editorJSMarkdownEngine.BlockHandlers[block.Type]; ok {
@@ -75,7 +77,7 @@ func ConvertEditorJSBlocksToMarkdown(blocks []goeditorjs.EditorJSBlock) (string,
 			results = append(results, md)
 		}
 	}
-	return strings.Join(results, "\n\n"), nil
+	return types.KnowledgeContent(strings.Join(results, "\n\n")), nil
 }
 
 // ListV2Handler is the default ListV2Handler for EditorJS HTML generation
@@ -200,14 +202,11 @@ func (h *VideoHandler) GenerateHTML(editorJSBlock goeditorjs.EditorJSBlock) (str
 		return "", err
 	}
 
-	res, _ := url.Parse(data.File.URL)
-	if res.Host == "" {
-		res.Host = h.StaticDomain
-	}
+	videoURL := buildStaticResourceURL(data.File.URL, h.StaticDomain)
 
 	html := strings.Builder{}
 	html.WriteString("<video controls preload=\"metadata\">")
-	html.WriteString(fmt.Sprintf("<source src=\"%s\">", res.RawPath))
+	html.WriteString(fmt.Sprintf("<source src=\"%s\">", videoURL))
 	html.WriteString("</video>")
 	if data.Caption != "" {
 		html.WriteString("\n")
@@ -340,13 +339,30 @@ func (h *ImageHandler) generateHTML(image *EditorImage) (string, error) {
 		class = fmt.Sprintf(`class="%s"`, strings.Join(classes, " "))
 	}
 
-	res, _ := url.Parse(image.File.URL)
-	if res.Host == "" {
-		res.Host = h.StaticDomain
-	}
-	url := res.RawPath
+	url := buildStaticResourceURL(image.File.URL, h.StaticDomain)
 
 	return fmt.Sprintf(`<img src="%s" alt="%s" %s/>`, url, image.Caption, class), nil
+}
+
+func buildStaticResourceURL(rawURL, staticDomain string) string {
+	res, err := url.Parse(rawURL)
+	if err != nil || rawURL == "" {
+		return rawURL
+	}
+
+	if res.IsAbs() {
+		return res.String()
+	}
+
+	if staticDomain == "" {
+		if res.RawPath != "" {
+			return res.RawPath
+		}
+		return res.RequestURI()
+	}
+
+	base := &url.URL{Scheme: "https", Host: staticDomain}
+	return base.ResolveReference(res).String()
 }
 
 type QuoteHandler struct{}
