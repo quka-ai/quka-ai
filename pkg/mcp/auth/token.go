@@ -38,46 +38,40 @@ type UserContext struct {
 	ExpiredAt int64
 }
 
-// ValidateRequest 验证 MCP 请求的认证信息
-// 支持三种认证方式（优先级从高到低）：
-// 1. URL 参数: ?token=xxx&space_id=xxx&resource=xxx
-// 2. HTTP Header: Authorization, X-Space-ID, X-Resource
-// 3. 环境变量: QUKA_ACCESS_TOKEN, QUKA_SPACE_ID, QUKA_RESOURCE
+// ValidateRequest 验证 MCP 请求的认证信息。
+// Access Token 只从 Authorization Header 读取（Bearer 或 raw token）。
+// 查询参数 ?token= 已废除，带上也会被忽略，不能单独完成认证。
+// space_id / resource 不是密钥，仍可来自 Header（X-Space-ID、X-Resource）或 query。
+// 环境变量不参与认证。
 func ValidateRequest(c *gin.Context, core *core.Core) (*UserContext, error) {
 	var token, spaceID, resource string
 
-	// 方式 1: 从 URL 参数提取
-	token = c.Query("token")
-	spaceID = c.Query("space_id")
-	resource = c.Query("resource")
-
-	// 方式 2: 从 HTTP Header 提取（如果 URL 参数为空）
-	if token == "" {
-		authHeader := c.GetHeader("Authorization")
-		if authHeader != "" {
-			parts := strings.SplitN(authHeader, " ", 2)
-			if len(parts) == 2 && parts[0] == "Bearer" {
-				token = parts[1]
-			} else {
-				token = parts[0]
-			}
+	authHeader := c.GetHeader("Authorization")
+	if authHeader != "" {
+		parts := strings.SplitN(authHeader, " ", 2)
+		if len(parts) == 2 && parts[0] == "Bearer" {
+			token = strings.TrimSpace(parts[1])
+		} else {
+			token = strings.TrimSpace(parts[0])
 		}
 	}
 
+	spaceID = c.Query("space_id")
 	if spaceID == "" {
 		spaceID = c.GetHeader("X-Space-ID")
 	}
 
+	resource = c.Query("resource")
 	if resource == "" {
 		resource = c.GetHeader("X-Resource")
 	}
 
 	// 验证必需参数
 	if token == "" {
-		return nil, fmt.Errorf("missing access token (provide via URL param, Authorization header, or env var)")
+		return nil, fmt.Errorf("missing access token (provide via Authorization header)")
 	}
 	if spaceID == "" {
-		return nil, fmt.Errorf("missing space_id (provide via URL param, X-Space-ID header, or env var)")
+		return nil, fmt.Errorf("missing space_id (provide via URL param or X-Space-ID header)")
 	}
 	if resource == "" {
 		resource = "knowledge" // 默认值

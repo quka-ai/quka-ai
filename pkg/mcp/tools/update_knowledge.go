@@ -1,0 +1,161 @@
+package tools
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/quka-ai/quka-ai/app/core"
+	"github.com/quka-ai/quka-ai/app/core/srv"
+	v1 "github.com/quka-ai/quka-ai/app/logic/v1"
+	"github.com/quka-ai/quka-ai/pkg/errors"
+	"github.com/quka-ai/quka-ai/pkg/i18n"
+	"github.com/quka-ai/quka-ai/pkg/mcp/auth"
+	"github.com/quka-ai/quka-ai/pkg/types"
+)
+
+// UpdateKnowledgeInput is a partial update. id is required. At least one of
+// content, title, tags, or resource must be set. content replaces the whole
+// markdown body. An empty content string leaves the stored body unchanged.
+type UpdateKnowledgeInput struct {
+	ID       string   `json:"id" jsonschema:"Knowledge ID to update"`
+	Content  string   `json:"content,omitempty" jsonschema:"Full markdown replacement of the body. Omit or leave empty to keep the stored body. Limited to 500000 UTF-8 bytes."`
+	Title    string   `json:"title,omitempty" jsonschema:"Replacement title. Not counted toward the content byte limit."`
+	Tags     []string `json:"tags,omitempty" jsonschema:"Replacement tags. Not counted toward the content byte limit."`
+	Resource string   `json:"resource,omitempty" jsonschema:"Resource id. __memory__ is forbidden. Not counted toward the content byte limit."`
+}
+
+// UpdateKnowledgeOutput does not include the knowledge body. Callers that
+// need the text must call get_knowledge, and must not write a blocks preview back.
+type UpdateKnowledgeOutput struct {
+	ID            string   `json:"id"`
+	Status        string   `json:"status"`
+	UpdatedFields []string `json:"updated_fields"`
+	Message       string   `json:"message"`
+}
+
+// UpdateKnowledgeHandler updates one knowledge entry the caller authored.
+type UpdateKnowledgeHandler struct {
+	core *core.Core
+}
+
+// NewUpdateKnowledgeHandler creates an update handler.
+func NewUpdateKnowledgeHandler(core *core.Core) *UpdateKnowledgeHandler {
+	return &UpdateKnowledgeHandler{core: core}
+}
+
+// Handle updates title, tags, resource, and/or the full markdown body.
+// Membership is already enforced by MCP auth. This handler additionally
+// requires the caller to be the author, including when the author is a viewer.
+func (h *UpdateKnowledgeHandler) Handle(
+	ctx context.Context,
+	_ *mcp.CallToolRequest,
+	args UpdateKnowledgeInput,
+) (*mcp.CallToolResult, UpdateKnowledgeOutput, error) {
+	userCtx, ok := auth.GetUserContext(ctx)
+	if !ok {
+		return nil, UpdateKnowledgeOutput{}, fmt.Errorf("user context not found")
+	}
+	if args.ID == "" {
+		return nil, UpdateKnowledgeOutput{}, errors.New("mcp.update_knowledge.id", i18n.ERROR_INVALIDARGUMENT, fmt.Errorf("knowledge id is required")).Code(http.StatusBadRequest)
+	}
+	if args.Resource == types.MEMORY_BACKING_RESOURCE {
+		return nil, UpdateKnowledgeOutput{}, errors.New("mcp.update_knowledge.resource", i18n.ERROR_INVALIDARGUMENT, fmt.Errorf("resource is not allowed")).Code(http.StatusBadRequest)
+	}
+
+	hasContent := len(args.Content) > 0
+	hasTitle := args.Title != ""
+	hasTags := len(args.Tags) > 0
+	hasResource := args.Resource != ""
+	if !hasContent && !hasTitle && !hasTags && !hasResource {
+		return nil, UpdateKnowledgeOutput{}, errors.New("mcp.update_knowledge.fields", i18n.ERROR_INVALIDARGUMENT, fmt.Errorf("at least one of content, title, tags, or resource is required")).Code(http.StatusBadRequest)
+	}
+	if hasContent {
+		if err := rejectOversizeKnowledgeContent(len(args.Content)); err != nil {
+			return nil, UpdateKnowledgeOutput{}, err
+		}
+	}
+
+	spaceID := userCtx.Field("space_id")
+	logic := v1.NewKnowledgeLogic(ctx, h.core)
+	existing, err := logic.GetKnowledge(spaceID, args.ID)
+	if err != nil {
+		return nil, UpdateKnowledgeOutput{}, err
+	}
+	if existing.UserID != userCtx.User {
+		return nil, UpdateKnowledgeOutput{}, errors.New("mcp.update_knowledge.author", i18n.ERROR_PERMISSION_DENIED, fmt.Errorf("permission denied: only the author can update this knowledge")).Code(http.StatusForbidden)
+	}
+
+	updateArgs := types.UpdateKnowledgeArgs{}
+	fields := make([]string, 0, 4)
+	contentChanged := false
+	if hasContent && args.Content != string(existing.Content) {
+		updateArgs.Content = types.KnowledgeContent(args.Content)
+		updateArgs.ContentType = types.KNOWLEDGE_CONTENT_TYPE_MARKDOWN
+		contentChanged = true
+		fields = append(fields, "content")
+	}
+	if hasTitle {
+		updateArgs.Title = args.Title
+		fields = append(fields, "title")
+	}
+	if hasTags {
+		updateArgs.Tags = append([]string(nil), args.Tags...)
+		fields = append(fields, "tags")
+	}
+	if hasResource {
+		updateArgs.Resource = args.Resource
+		fields = append(fields, "resource")
+	}
+	if len(fields) == 0 {
+		return nil, UpdateKnowledgeOutput{}, errors.New("mcp.update_knowledge.fields", i18n.ERROR_INVALIDARGUMENT, fmt.Errorf("at least one of content, title, tags, or resource is required")).Code(http.StatusBadRequest)
+	}
+
+	if err := logic.Update(spaceID, args.ID, updateArgs); err != nil {
+		return nil, UpdateKnowledgeOutput{}, err
+	}
+
+	status := "updated"
+	message := "Knowledge updated"
+	if contentChanged {
+		status = "updated_and_reprocessing"
+		message = "Knowledge updated and content is being reprocessed"
+	}
+	output := UpdateKnowledgeOutput{
+		ID:            args.ID,
+		Status:        status,
+		UpdatedFields: fields,
+		Message:       message,
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: message},
+		},
+	}, output, nil
+}
+
+// RegisterUpdateKnowledgeTool registers update_knowledge.
+func RegisterUpdateKnowledgeTool(server *mcp.Server, core *core.Core) {
+	handler := NewUpdateKnowledgeHandler(core)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "update_knowledge",
+		Description: "Update a knowledge entry you authored in the current space. At least one of content, title, tags, or resource is required. content is a full markdown replacement and is reprocessed; omit it to change metadata without clearing the body or re-running summarization. Content is limited to 500000 UTF-8 bytes before encryption and is rejected, not truncated. resource __memory__ is forbidden. The response does not include the body; call get_knowledge for the full text and do not write a blocks preview back. Viewers can update their own entries. Editors cannot update another author's entry through this tool.",
+	}, handler.Handle)
+}
+
+func requireMCPEditPermission(ctx context.Context, appCore *core.Core, userID, spaceID string) error {
+	membership, err := appCore.Store().UserSpaceStore().GetUserSpaceRole(ctx, userID, spaceID)
+	if err != nil || membership == nil || !appCore.Srv().RBAC().CheckPermission(membership.Role, srv.PermissionEdit) {
+		return errors.New("mcp.create_knowledge.permission", i18n.ERROR_PERMISSION_DENIED, fmt.Errorf("permission denied: PermissionEdit is required")).Code(http.StatusForbidden)
+	}
+	return nil
+}
+
+func rejectOversizeKnowledgeContent(n int) error {
+	if n > mcpKnowledgeContentByteLimit {
+		return errors.New("mcp.knowledge.content_limit", i18n.ERROR_INVALIDARGUMENT, fmt.Errorf("content length %d exceeds the 500000 byte plaintext limit", n)).Code(http.StatusBadRequest)
+	}
+	return nil
+}

@@ -306,82 +306,101 @@ func (l *KnowledgeLogic) Update(spaceID, id string, args types.UpdateKnowledgeAr
 		return errors.New("KnowledgeLogic.Update.MemoryBackingKnowledge", i18n.ERROR_NOT_FOUND, nil).Code(http.StatusNotFound)
 	}
 
-	if args.ContentType == types.KNOWLEDGE_CONTENT_TYPE_BLOCKS {
-		blocks, err := editorjs.ParseRawToBlocks(json.RawMessage(args.Content))
-		if err != nil {
-			return errors.New("KnowledgeLogic.Update.ConvertEditorJSBlocksToRaw", i18n.ERROR_INTERNAL, err)
-		}
+	// len == 0 covers an omitted body and an explicit empty string. Encrypting
+	// that empty plaintext writes a 32-byte IV ciphertext when encryption is on,
+	// and the read path then returns an empty body. Skip the write entirely.
+	contentProvided := len(args.Content) > 0
+	if contentProvided {
+		if args.ContentType == types.KNOWLEDGE_CONTENT_TYPE_BLOCKS {
+			blocks, err := editorjs.ParseRawToBlocks(json.RawMessage(args.Content))
+			if err != nil {
+				return errors.New("KnowledgeLogic.Update.ConvertEditorJSBlocksToRaw", i18n.ERROR_INTERNAL, err)
+			}
 
-		blocks.Blocks = editorjs.RemoveFileBlockHost(blocks.Blocks, lo.If(l.core.Cfg().ObjectStorage.S3.UsePathStyle, l.core.Cfg().ObjectStorage.S3.Bucket).Else(""))
-		args.Content, err = json.Marshal(blocks)
-		if err != nil {
-			return errors.New("KnowledgeLogic.Update.ConvertEditorJSBlocksToRaw", i18n.ERROR_INTERNAL, err)
-		}
-	} else if args.ContentType == types.KNOWLEDGE_CONTENT_TYPE_BLOCKS_V2 {
-		var blocks []editorjs.BlockNoteBlock
-		if err := json.Unmarshal(json.RawMessage(args.Content), &blocks); err != nil {
-			return errors.New("KnowledgeLogic.Update.ParseBlockNoteBlocks", i18n.ERROR_INTERNAL, err)
-		}
+			blocks.Blocks = editorjs.RemoveFileBlockHost(blocks.Blocks, lo.If(l.core.Cfg().ObjectStorage.S3.UsePathStyle, l.core.Cfg().ObjectStorage.S3.Bucket).Else(""))
+			args.Content, err = json.Marshal(blocks)
+			if err != nil {
+				return errors.New("KnowledgeLogic.Update.ConvertEditorJSBlocksToRaw", i18n.ERROR_INTERNAL, err)
+			}
+		} else if args.ContentType == types.KNOWLEDGE_CONTENT_TYPE_BLOCKS_V2 {
+			var blocks []editorjs.BlockNoteBlock
+			if err := json.Unmarshal(json.RawMessage(args.Content), &blocks); err != nil {
+				return errors.New("KnowledgeLogic.Update.ParseBlockNoteBlocks", i18n.ERROR_INTERNAL, err)
+			}
 
-		blocks = editorjs.RemoveBlockNoteFileBlockHost(blocks, lo.If(l.core.Cfg().ObjectStorage.S3.UsePathStyle, l.core.Cfg().ObjectStorage.S3.Bucket).Else(""))
-		args.Content, err = json.Marshal(blocks)
-		if err != nil {
-			return errors.New("KnowledgeLogic.Update.RemoveBlockNoteFileBlockHost", i18n.ERROR_INTERNAL, err)
-		}
-	}
-
-	tagsChanged := false
-	if len(args.Tags) != 0 {
-		if len(args.Tags) != len(oldKnowledge.Tags) {
-			tagsChanged = true
-		} else {
-			for _, v := range args.Tags {
-				matched := false
-				for _, vv := range oldKnowledge.Tags {
-					if v == vv {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					tagsChanged = true
-					break
-				}
+			blocks = editorjs.RemoveBlockNoteFileBlockHost(blocks, lo.If(l.core.Cfg().ObjectStorage.S3.UsePathStyle, l.core.Cfg().ObjectStorage.S3.Bucket).Else(""))
+			args.Content, err = json.Marshal(blocks)
+			if err != nil {
+				return errors.New("KnowledgeLogic.Update.RemoveBlockNoteFileBlockHost", i18n.ERROR_INTERNAL, err)
 			}
 		}
 	}
 
-	if oldKnowledge.Content, err = l.core.DecryptData(oldKnowledge.Content); err != nil {
-		return errors.New("KnowledgeLogic.Update.DecryptData.oldKnowledge", i18n.ERROR_INTERNAL, err)
+	contentChanged := false
+	if contentProvided {
+		plain, decErr := l.core.DecryptData(oldKnowledge.Content)
+		if decErr != nil {
+			return errors.New("KnowledgeLogic.Update.DecryptData.oldKnowledge", i18n.ERROR_INTERNAL, decErr)
+		}
+		if string(args.Content) != string(plain) {
+			contentChanged = true
+		}
 	}
 
-	var summary []string
-	if !tagsChanged {
-		summary = append(summary, "tags")
+	update := types.UpdateKnowledgeArgs{
+		Resource: args.Resource,
+		Title:    args.Title,
+		Tags:     args.Tags,
+		Kind:     args.Kind,
 	}
-	if string(args.Content) != string(oldKnowledge.Content) {
+	if contentChanged {
+		tagsChanged := false
+		if len(args.Tags) != 0 {
+			if len(args.Tags) != len(oldKnowledge.Tags) {
+				tagsChanged = true
+			} else {
+				for _, v := range args.Tags {
+					matched := false
+					for _, vv := range oldKnowledge.Tags {
+						if v == vv {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						tagsChanged = true
+						break
+					}
+				}
+			}
+		}
+
+		var summary []string
+		if !tagsChanged {
+			summary = append(summary, "tags")
+		}
 		summary = append(summary, "content")
-	}
-	if args.Title == "" {
-		summary = append(summary, "title")
+		if args.Title == "" {
+			summary = append(summary, "title")
+		}
+
+		encrypted, encErr := l.core.EncryptData([]byte(args.Content.String()))
+		if encErr != nil {
+			return errors.New("KnowledgeLogic.Update.EncryptData", i18n.ERROR_INTERNAL, encErr)
+		}
+		update.Content = encrypted
+		update.ContentType = args.ContentType
+		update.Stage = types.KNOWLEDGE_STAGE_SUMMARIZE
+		update.Summary = strings.Join(summary, ",")
 	}
 
-	if args.Content, err = l.core.EncryptData([]byte(args.Content.String())); err != nil {
-		return errors.New("KnowledgeLogic.Update.EncryptData", i18n.ERROR_INTERNAL, err)
-	}
-
-	err = l.core.Store().KnowledgeStore().Update(l.ctx, spaceID, id, types.UpdateKnowledgeArgs{
-		Resource:    args.Resource,
-		Title:       args.Title,
-		Content:     args.Content,
-		ContentType: args.ContentType,
-		Tags:        args.Tags,
-		Stage:       types.KNOWLEDGE_STAGE_SUMMARIZE,
-		Kind:        args.Kind,
-		Summary:     strings.Join(summary, ","),
-	})
+	err = l.core.Store().KnowledgeStore().Update(l.ctx, spaceID, id, update)
 	if err != nil {
 		return errors.New("KnowledgeLogic.Update.KnowledgeStore.Update", i18n.ERROR_INTERNAL, err)
+	}
+
+	if !contentChanged {
+		return nil
 	}
 
 	go safe.Run(func() {

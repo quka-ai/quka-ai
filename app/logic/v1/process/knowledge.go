@@ -148,8 +148,8 @@ func (p *KnowledgeProcess) CheckProcess(id string, handler func()) {
 }
 
 func NewSummaryRequest(data types.Knowledge) chan SummaryResponse {
-	if knowledgeProcess == nil || knowledgeProcess.ctx.Err() != nil {
-		slog.Error("Knowledge Process not working", slog.String("error", knowledgeProcess.ctx.Err().Error()),
+	if errText := knowledgeProcessUnavailable(); errText != "" {
+		slog.Error("Knowledge Process not working", slog.String("error", errText),
 			slog.String("space_id", data.SpaceID), slog.String("knowledge_id", data.ID))
 		return nil
 	}
@@ -164,8 +164,8 @@ func NewSummaryRequest(data types.Knowledge) chan SummaryResponse {
 }
 
 func NewEmbeddingRequest(data types.Knowledge) chan EmbeddingResponse {
-	if knowledgeProcess == nil || knowledgeProcess.ctx.Err() != nil {
-		slog.Error("Knowledge Process not working", slog.String("error", knowledgeProcess.ctx.Err().Error()),
+	if errText := knowledgeProcessUnavailable(); errText != "" {
+		slog.Error("Knowledge Process not working", slog.String("error", errText),
 			slog.String("space_id", data.SpaceID), slog.String("knowledge_id", data.ID))
 		return nil
 	}
@@ -177,6 +177,16 @@ func NewEmbeddingRequest(data types.Knowledge) chan EmbeddingResponse {
 		response: resp,
 	}
 	return resp
+}
+
+func knowledgeProcessUnavailable() string {
+	if knowledgeProcess == nil {
+		return "knowledge process is not running"
+	}
+	if err := knowledgeProcess.ctx.Err(); err != nil {
+		return err.Error()
+	}
+	return ""
 }
 
 func (p *KnowledgeProcess) ProcessSummary() {

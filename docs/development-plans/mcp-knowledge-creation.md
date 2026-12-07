@@ -408,33 +408,7 @@ claude mcp add --transport http quka https://your-quka.com/api/v1/mcp
 
 **认证配置**:
 
-由于 Claude Code 的 HTTP transport 配置可能不直接支持自定义 Headers，有两种方案：
-
-**方案 A: URL 参数传递** (推荐)
-
-```bash
-claude mcp add --transport http quka \
-  "https://your-quka.com/api/v1/mcp?token=your-64-char-token&space_id=550e8400-e29b-41d4-a716-446655440000"
-```
-
-服务端从 URL 参数读取认证信息，然后设置到 context 中。
-
-**方案 B: 环境变量**
-
-```bash
-# 在 shell 配置文件中设置
-export QUKA_ACCESS_TOKEN="your-64-char-access-token"
-export QUKA_SPACE_ID="550e8400-e29b-41d4-a716-446655440000"
-export QUKA_RESOURCE="claude-conversations"
-
-# 然后添加服务器
-claude mcp add --transport http quka https://your-quka.com/api/v1/mcp
-```
-
-MCP 服务端从环境变量读取（如果客户端传递了环境变量）。
-
-**方案 C: 配置文件扩展** (如果支持自定义 Headers)
-如果 Claude Code 支持在配置文件中添加自定义 Headers：
+**Breaking**：MCP Access Token 只接受 `Authorization` Header（`Bearer <token>` 或 raw token）。`?token=` 会返回 401，服务端不再读取该查询参数。环境变量也不参与认证。`space_id` 与 `resource` 不是密钥，仍可放在 `X-Space-ID` / `X-Resource`，或 query `space_id` / `resource`。
 
 ```json
 {
@@ -454,7 +428,12 @@ MCP 服务端从环境变量读取（如果客户端传递了环境变量）。
 }
 ```
 
-**推荐实现**: 优先实现方案 A（URL 参数），同时支持方案 C（HTTP Headers），提供最大的灵活性。
+`space_id` 也可以留在 URL 上，token 仍然必须在 Header：
+
+```text
+https://your-quka.com/api/v1/mcp?space_id=550e8400-e29b-41d4-a716-446655440000
+Authorization: Bearer your-64-char-access-token
+```
 
 ## 4. 实施步骤
 
@@ -498,10 +477,8 @@ MCP 服务端从环境变量读取（如果客户端传递了环境变量）。
 #### 2.1 MCP 认证实现
 
 - [ ] 实现 `pkg/mcp/auth/token.go` 中的验证逻辑
-- [ ] 支持多种认证方式（优先级从高到低）：
-  - 方式 1: URL 参数 (`?token=xxx&space_id=xxx&resource=xxx`)
-  - 方式 2: HTTP Header (`Authorization: Bearer {token}`, `X-Space-ID`, `X-Resource`)
-  - 方式 3: 环境变量（如果客户端传递）
+- [ ] Access Token 只从 `Authorization` Header 读取（`Bearer <token>` 或 raw token）。不要读取 `?token=`，环境变量不参与认证
+  - `space_id` / `resource` 可用 Header（`X-Space-ID`、`X-Resource`）或 query（`space_id`、`resource`）
 - [ ] 调用现有的 `AuthLogic.GetAccessTokenDetail(appid, token)` 验证 token
 - [ ] 验证 token 有效性（未过期）
 - [ ] 从 token 中提取 userID 和 appid
@@ -1219,7 +1196,6 @@ package auth
 
 import (
     "fmt"
-    "os"
     "strings"
     "time"
 
@@ -1238,49 +1214,33 @@ type UserContext struct {
 func ValidateRequest(c *gin.Context, core *core.Core) (*UserContext, error) {
     var token, spaceID, resource string
 
-    // 认证方式优先级：URL 参数 > HTTP Header > 环境变量
-
-    // 方式 1: 从 URL 参数提取
-    token = c.Query("token")
-    spaceID = c.Query("space_id")
-    resource = c.Query("resource")
-
-    // 方式 2: 从 HTTP Header 提取（如果 URL 参数为空）
-    if token == "" {
-        authHeader := c.GetHeader("Authorization")
-        if authHeader != "" {
-            parts := strings.SplitN(authHeader, " ", 2)
-            if len(parts) == 2 && parts[0] == "Bearer" {
-                token = parts[1]
-            }
+    // Access Token 只来自 Authorization。?token= 必须忽略。
+    authHeader := c.GetHeader("Authorization")
+    if authHeader != "" {
+        parts := strings.SplitN(authHeader, " ", 2)
+        if len(parts) == 2 && parts[0] == "Bearer" {
+            token = strings.TrimSpace(parts[1])
+        } else {
+            token = strings.TrimSpace(parts[0])
         }
     }
 
+    spaceID = c.Query("space_id")
     if spaceID == "" {
         spaceID = c.GetHeader("X-Space-ID")
     }
 
+    resource = c.Query("resource")
     if resource == "" {
         resource = c.GetHeader("X-Resource")
     }
 
-    // 方式 3: 从环境变量提取（如果前两种方式都为空）
-    if token == "" {
-        token = os.Getenv("QUKA_ACCESS_TOKEN")
-    }
-    if spaceID == "" {
-        spaceID = os.Getenv("QUKA_SPACE_ID")
-    }
-    if resource == "" {
-        resource = os.Getenv("QUKA_RESOURCE")
-    }
-
     // 验证必需参数
     if token == "" {
-        return nil, fmt.Errorf("missing access token (provide via URL param, Authorization header, or env var)")
+        return nil, fmt.Errorf("missing access token (provide via Authorization header)")
     }
     if spaceID == "" {
-        return nil, fmt.Errorf("missing space_id (provide via URL param, X-Space-ID header, or env var)")
+        return nil, fmt.Errorf("missing space_id (provide via URL param or X-Space-ID header)")
     }
     if resource == "" {
         resource = "knowledge" // 默认值
@@ -1513,9 +1473,9 @@ func (s *Server) setupRoutes() {
 
 - ✅ **确认 Claude Code CLI 已支持 Streamable HTTP transport**
 - ✅ 添加 `claude mcp add --transport http` 命令示例
-- ✅ 实现多种认证方式：URL 参数、HTTP Header、环境变量
-- ✅ 推荐使用 URL 参数方式（最简单）
-- ✅ 更新认证代码以支持多种认证来源
+- ✅ Access Token 仅使用 Authorization Header（Bearer 或 raw token）
+- ✅ 废除 `?token=`。仅带 query token 的请求返回 401
+- ✅ `space_id` / `resource` 仍可使用 query 或 Header；环境变量不参与认证
 
 ### v4.0 (2025-10-13) - SSH 方案（已废弃）
 
