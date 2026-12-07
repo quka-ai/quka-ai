@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/gin-gonic/gin"
@@ -344,6 +345,9 @@ func newUpdateContractWorld(t *testing.T, encrypt bool) *updateContractWorld {
 	setUnexported(provider, "stores", &sqlstore.Stores{
 		KnowledgeStore: knowledge,
 		VectorStore:    vectors,
+		// notes is a real row so the metadata-only rebind stays legal
+		// once a non-default resource must exist in the table.
+		ResourceStore: contractResources{},
 	})
 	setUnexported(c, "stores", func() *sqlstore.Provider { return provider })
 	setUnexported(c, "srv", srv.SetupSrvs())
@@ -551,17 +555,46 @@ func (s *memKnowledge) Delete(context.Context, string, string) error {
 func (s *memKnowledge) DeleteAll(context.Context, string) error {
 	panic("test double: KnowledgeStore.DeleteAll")
 }
-func (s *memKnowledge) BatchDelete(context.Context, []string) error {
-	panic("test double: KnowledgeStore.BatchDelete")
+func (s *memKnowledge) BatchDelete(_ context.Context, ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	drop := map[string]struct{}{}
+	for _, id := range ids {
+		drop[id] = struct{}{}
+	}
+	for key, row := range s.rows {
+		if _, ok := drop[row.ID]; ok {
+			delete(s.rows, key)
+		}
+	}
+	return nil
 }
-func (s *memKnowledge) ListKnowledges(context.Context, types.GetKnowledgeOptions, uint64, uint64) ([]*types.Knowledge, error) {
-	panic("test double: KnowledgeStore.ListKnowledges")
+func (s *memKnowledge) ListKnowledges(_ context.Context, opts types.GetKnowledgeOptions, _, _ uint64) ([]*types.Knowledge, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*types.Knowledge
+	for _, row := range s.rows {
+		if knowledgeMatches(row, opts) {
+			cp := cloneKnowledge(*row)
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
 }
-func (s *memKnowledge) ListKnowledgeIDs(context.Context, types.GetKnowledgeOptions, uint64, uint64) ([]string, error) {
-	panic("test double: KnowledgeStore.ListKnowledgeIDs")
+func (s *memKnowledge) ListKnowledgeIDs(ctx context.Context, opts types.GetKnowledgeOptions, page, pageSize uint64) ([]string, error) {
+	list, err := s.ListKnowledges(ctx, opts, page, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(list))
+	for _, row := range list {
+		ids = append(ids, row.ID)
+	}
+	return ids, nil
 }
-func (s *memKnowledge) Total(context.Context, types.GetKnowledgeOptions) (uint64, error) {
-	panic("test double: KnowledgeStore.Total")
+func (s *memKnowledge) Total(ctx context.Context, opts types.GetKnowledgeOptions) (uint64, error) {
+	list, err := s.ListKnowledges(ctx, opts, 0, 0)
+	return uint64(len(list)), err
 }
 func (s *memKnowledge) ListLiteKnowledges(context.Context, types.GetKnowledgeOptions, uint64, uint64) ([]*types.KnowledgeLite, error) {
 	panic("test double: KnowledgeStore.ListLiteKnowledges")
@@ -581,8 +614,81 @@ func (s *memKnowledge) ListProcessingKnowledges(context.Context, int, uint64, ui
 func (s *memKnowledge) ListFailedKnowledges(context.Context, types.KnowledgeStage, int, uint64, uint64) ([]types.Knowledge, error) {
 	panic("test double: KnowledgeStore.ListFailedKnowledges")
 }
-func (s *memKnowledge) UpdateExpiredAt(context.Context, string, int64) error {
-	panic("test double: KnowledgeStore.UpdateExpiredAt")
+func (s *memKnowledge) UpdateExpiredAt(_ context.Context, knowledgeID string, expiredAt int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, row := range s.rows {
+		if row.ID == knowledgeID {
+			row.ExpiredAt = expiredAt
+		}
+	}
+	return nil
+}
+
+func knowledgeMatches(row *types.Knowledge, opts types.GetKnowledgeOptions) bool {
+	if opts.SpaceID != "" && row.SpaceID != opts.SpaceID {
+		return false
+	}
+	if opts.ID != "" && row.ID != opts.ID {
+		return false
+	}
+	if opts.UserID != "" && row.UserID != opts.UserID {
+		return false
+	}
+	if opts.Resource != nil {
+		if len(opts.Resource.Include) > 0 {
+			found := false
+			for _, id := range opts.Resource.Include {
+				if row.Resource == id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		} else {
+			for _, id := range opts.Resource.Exclude {
+				if row.Resource == id {
+					return false
+				}
+			}
+		}
+	}
+	if opts.Keywords != "" && row.ID != opts.Keywords && !strings.Contains(row.Title, opts.Keywords) {
+		return false
+	}
+	if !opts.IncludeExpired && !opts.ExpiredOnly && row.ExpiredAt != 0 && row.ExpiredAt <= time.Now().Unix() {
+		return false
+	}
+	return true
+}
+
+// contractResources makes the id "notes" a real row for the existing
+// metadata-only rebind test. Every other id, including the virtual default
+// and __memory__, is absent.
+type contractResources struct{}
+
+func (contractResources) GetTable(...interface{}) string { return "resource" }
+func (contractResources) Create(context.Context, types.Resource) error {
+	return nil
+}
+func (contractResources) GetResource(_ context.Context, spaceID, id string) (*types.Resource, error) {
+	if id == "notes" {
+		return &types.Resource{ID: "notes", SpaceID: spaceID, Title: "notes", Tag: "resources"}, nil
+	}
+	return nil, sql.ErrNoRows
+}
+func (contractResources) Update(context.Context, string, string, string, string, string, int) error {
+	return nil
+}
+func (contractResources) Delete(context.Context, string, string) error { return nil }
+func (contractResources) DeleteAll(context.Context, string) error      { return nil }
+func (contractResources) ListResources(_ context.Context, spaceID string, _, _ uint64) ([]types.Resource, error) {
+	return []types.Resource{{ID: "notes", SpaceID: spaceID, Title: "notes", Tag: "resources"}}, nil
+}
+func (contractResources) ListUserResources(context.Context, string, uint64, uint64) ([]types.Resource, error) {
+	return nil, nil
 }
 
 type memVectors struct {
@@ -592,9 +698,10 @@ type memVectors struct {
 }
 
 type vectorSnap struct {
-	id     string
-	userID string
-	emb    string
+	id       string
+	userID   string
+	emb      string
+	resource string
 }
 
 func newMemVectors() *memVectors {
@@ -605,6 +712,14 @@ func (s *memVectors) seed(spaceID, knowledgeID, userID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rows[knowledgeKey(spaceID, knowledgeID)] = vectorSnap{id: knowledgeID + "-vec", userID: userID, emb: "1,2,3"}
+}
+
+func (s *memVectors) tagResource(spaceID, knowledgeID, resource string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.rows[knowledgeKey(spaceID, knowledgeID)]
+	row.resource = resource
+	s.rows[knowledgeKey(spaceID, knowledgeID)] = row
 }
 
 func (s *memVectors) snapshot(spaceID, knowledgeID string) vectorSnap {
@@ -684,10 +799,16 @@ func (s *memVectors) DeleteAll(context.Context, string) error {
 	return nil
 }
 
-func (s *memVectors) DeleteByResource(context.Context, string, string) error {
+func (s *memVectors) DeleteByResource(_ context.Context, spaceID, resource string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writes++
+	prefix := spaceID + "\x00"
+	for key, row := range s.rows {
+		if strings.HasPrefix(key, prefix) && row.resource == resource {
+			delete(s.rows, key)
+		}
+	}
 	return nil
 }
 
