@@ -7,13 +7,21 @@ import (
 	"log/slog"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/samber/lo"
+
 	"github.com/quka-ai/quka-ai/app/core"
 	v1 "github.com/quka-ai/quka-ai/app/logic/v1"
 	"github.com/quka-ai/quka-ai/pkg/mcp/auth"
 	"github.com/quka-ai/quka-ai/pkg/types"
 	"github.com/quka-ai/quka-ai/pkg/utils/editorjs"
-	"github.com/samber/lo"
 )
+
+// mcpKnowledgeContentByteLimit is the plaintext cap for MCP create/update.
+// It is Go len(content) on the UTF-8 string before encryption: 500×1000,
+// matching this repo's decimal KB (the agent tool calls 100000 "100KB").
+// Title, tags, resource and id are not counted. Do not use 512000, rune
+// counts, ciphertext length, or remote object size.
+const mcpKnowledgeContentByteLimit = 500_000
 
 // CreateKnowledgeInput 创建知识的输入参数
 type CreateKnowledgeInput struct {
@@ -54,6 +62,14 @@ func (h *CreateKnowledgeHandler) Handle(
 		return nil, CreateKnowledgeOutput{}, fmt.Errorf("user context not found")
 	}
 
+	spaceID := userCtx.Field("space_id")
+	if err := requireMCPEditPermission(ctx, h.core, userCtx.User, spaceID); err != nil {
+		return nil, CreateKnowledgeOutput{}, err
+	}
+	if err := rejectOversizeKnowledgeContent(len(args.Content)); err != nil {
+		return nil, CreateKnowledgeOutput{}, err
+	}
+
 	// 转换 content type
 	contentType := types.StringToKnowledgeContentType(args.ContentType)
 	if contentType == types.KNOWLEDGE_CONTENT_TYPE_UNKNOWN {
@@ -66,7 +82,7 @@ func (h *CreateKnowledgeHandler) Handle(
 	// 调用 KnowledgeLogic 创建知识
 	logic := v1.NewKnowledgeLogic(ctx, h.core)
 	id, err := logic.InsertContentAsyncWithSource(
-		userCtx.Field("space_id"),
+		spaceID,
 		lo.If(args.Resource != "", args.Resource).Else(userCtx.Field("resource")),
 		types.KindNewFromString(args.Kind),
 		content,
@@ -220,7 +236,7 @@ func RegisterCreateKnowledgeTool(server *mcp.Server, core *core.Core) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "create_knowledge",
-		Description: "Create a new knowledge entry in QukaAI. The knowledge will be processed asynchronously (summarization and embedding) in the background. IMPORTANT: Content must be in standard markdown format with proper structure (headings, lists, code blocks, etc.).",
+		Description: "Create a new knowledge entry in QukaAI. The knowledge will be processed asynchronously (summarization and embedding) in the background. IMPORTANT: Content must be in standard markdown format with proper structure (headings, lists, code blocks, etc.). Requires PermissionEdit in the space (chief, admin, or editor). Content is limited to 500000 UTF-8 bytes before encryption; longer content is rejected and not truncated.",
 	}, handler.Handle)
 }
 
