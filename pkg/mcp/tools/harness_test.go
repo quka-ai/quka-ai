@@ -3,6 +3,7 @@ package tools_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jmoiron/sqlx"
 	"github.com/lib/pq"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pgvector/pgvector-go"
@@ -25,6 +27,7 @@ import (
 	"github.com/quka-ai/quka-ai/pkg/ai"
 	mcppkg "github.com/quka-ai/quka-ai/pkg/mcp"
 	"github.com/quka-ai/quka-ai/pkg/mcp/auth"
+	pkgsql "github.com/quka-ai/quka-ai/pkg/sqlstore"
 	"github.com/quka-ai/quka-ai/pkg/types"
 	"github.com/quka-ai/quka-ai/pkg/utils"
 )
@@ -43,6 +46,7 @@ const (
 
 func init() {
 	gin.SetMode(gin.TestMode)
+	sql.Register("quka-contract-tx", txDriver{})
 	if len(mcpEncryptKey) != 32 {
 		panic("mcpEncryptKey must be 32 bytes")
 	}
@@ -56,6 +60,9 @@ type mcpWorld struct {
 	users     *memUsers
 	tokens    *memTokens
 	members   *memMembership
+	resources *memResources
+	chunks    *memChunks
+	memories  *memMemories
 	baseURL   string
 }
 
@@ -70,17 +77,24 @@ func newMCPWorld(t *testing.T, encrypt bool) *mcpWorld {
 	users := newMemUsers()
 	tokens := newMemTokens()
 	members := newMemMembership()
-	resources := &memResources{}
+	resources := newMemResources()
+	chunks := newMemChunks()
+	memories := newMemMemories()
 	c := &core.Core{}
 	c.Plugins = &fixturePlugin{appid: mcpAppID, key: key}
 	provider := &sqlstore.Provider{}
+	installNoopTx(provider)
 	setUnexported(provider, "stores", &sqlstore.Stores{
-		KnowledgeStore:   knowledge,
-		VectorStore:      vectors,
-		UserStore:        users,
-		AccessTokenStore: tokens,
-		UserSpaceStore:   members,
-		ResourceStore:    resources,
+		KnowledgeStore:      knowledge,
+		VectorStore:         vectors,
+		UserStore:           users,
+		AccessTokenStore:    tokens,
+		UserSpaceStore:      members,
+		ResourceStore:       resources,
+		KnowledgeChunkStore: chunks,
+		MemoryStore:         memories,
+		MemoryBindingStore:  memBindings{},
+		MemoryEdgeStore:     memEdges{},
 	})
 	setUnexported(c, "stores", func() *sqlstore.Provider { return provider })
 	setUnexported(c, "srv", srv.SetupSrvs())
@@ -93,6 +107,9 @@ func newMCPWorld(t *testing.T, encrypt bool) *mcpWorld {
 		users:     users,
 		tokens:    tokens,
 		members:   members,
+		resources: resources,
+		chunks:    chunks,
+		memories:  memories,
 	}
 	w.seedDirectory()
 
@@ -121,6 +138,14 @@ func (w *mcpWorld) seedDirectory() {
 		w.seedKnowledge(a.id, mcpSpace, "k-"+a.id, "body-of-"+a.id, types.DEFAULT_RESOURCE)
 	}
 	w.addUser("outsider", "token-outsider", "", "")
+	// "notes" is a real quka_resource row so existing resource-rebind cases
+	// stay valid once a non-default id must exist in the table.
+	w.resources.put(types.Resource{
+		ID:      "notes",
+		SpaceID: mcpSpace,
+		Title:   "notes",
+		Tag:     "resources",
+	})
 	w.tokens.put(&types.AccessToken{
 		Appid:     mcpAppID,
 		UserID:    "chief",
@@ -168,7 +193,34 @@ func (w *mcpWorld) seedKnowledge(userID, spaceID, id, plain, resource string) {
 	})
 	if resource != types.MEMORY_BACKING_RESOURCE {
 		w.vectors.seed(spaceID, id, userID)
+		w.vectors.tagResource(spaceID, id, resource)
 	}
+}
+
+func (w *mcpWorld) sessionHeaders(t *testing.T, token, spaceID string, extra http.Header) *mcp.ClientSession {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	header := make(http.Header)
+	header.Set("Authorization", "Bearer "+token)
+	header.Set("X-Space-ID", spaceID)
+	for key, values := range extra {
+		header.Del(key)
+		for _, value := range values {
+			header.Add(key, value)
+		}
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "quka-contract", Version: "v0"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:   w.baseURL + "/api/v1/mcp",
+		HTTPClient: &http.Client{Transport: headerRoundTripper{header: header}},
+		MaxRetries: -1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("header auth connect: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session
 }
 
 func (w *mcpWorld) plaintext(content types.KnowledgeContent) string {
@@ -510,9 +562,10 @@ func (p *fixturePlugin) AppendKnowledgeContentToDocs(docs []*types.PassageInfo, 
 func pairKey(a, b string) string { return a + "\x00" + b }
 
 type memKnowledge struct {
-	mu         sync.Mutex
-	rows       map[string]*types.Knowledge
-	lastUpdate types.UpdateKnowledgeArgs
+	mu              sync.Mutex
+	rows            map[string]*types.Knowledge
+	lastUpdate      types.UpdateKnowledgeArgs
+	expiredAtWrites int
 }
 
 func newMemKnowledge() *memKnowledge {
@@ -629,17 +682,46 @@ func (s *memKnowledge) Delete(context.Context, string, string) error {
 func (s *memKnowledge) DeleteAll(context.Context, string) error {
 	panic("test double: KnowledgeStore.DeleteAll")
 }
-func (s *memKnowledge) BatchDelete(context.Context, []string) error {
-	panic("test double: KnowledgeStore.BatchDelete")
+func (s *memKnowledge) BatchDelete(_ context.Context, ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	drop := map[string]struct{}{}
+	for _, id := range ids {
+		drop[id] = struct{}{}
+	}
+	for key, row := range s.rows {
+		if _, ok := drop[row.ID]; ok {
+			delete(s.rows, key)
+		}
+	}
+	return nil
 }
-func (s *memKnowledge) ListKnowledges(context.Context, types.GetKnowledgeOptions, uint64, uint64) ([]*types.Knowledge, error) {
-	panic("test double: KnowledgeStore.ListKnowledges")
+func (s *memKnowledge) ListKnowledges(_ context.Context, opts types.GetKnowledgeOptions, _, _ uint64) ([]*types.Knowledge, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*types.Knowledge
+	for _, row := range s.rows {
+		if knowledgeMatches(row, opts) {
+			cp := cloneKnowledge(*row)
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
 }
-func (s *memKnowledge) ListKnowledgeIDs(context.Context, types.GetKnowledgeOptions, uint64, uint64) ([]string, error) {
-	panic("test double: KnowledgeStore.ListKnowledgeIDs")
+func (s *memKnowledge) ListKnowledgeIDs(ctx context.Context, opts types.GetKnowledgeOptions, page, pageSize uint64) ([]string, error) {
+	list, err := s.ListKnowledges(ctx, opts, page, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(list))
+	for _, row := range list {
+		ids = append(ids, row.ID)
+	}
+	return ids, nil
 }
-func (s *memKnowledge) Total(context.Context, types.GetKnowledgeOptions) (uint64, error) {
-	panic("test double: KnowledgeStore.Total")
+func (s *memKnowledge) Total(ctx context.Context, opts types.GetKnowledgeOptions) (uint64, error) {
+	list, err := s.ListKnowledges(ctx, opts, 0, 0)
+	return uint64(len(list)), err
 }
 func (s *memKnowledge) ListLiteKnowledges(context.Context, types.GetKnowledgeOptions, uint64, uint64) ([]*types.KnowledgeLite, error) {
 	panic("test double: KnowledgeStore.ListLiteKnowledges")
@@ -659,22 +741,98 @@ func (s *memKnowledge) ListProcessingKnowledges(context.Context, int, uint64, ui
 func (s *memKnowledge) ListFailedKnowledges(context.Context, types.KnowledgeStage, int, uint64, uint64) ([]types.Knowledge, error) {
 	panic("test double: KnowledgeStore.ListFailedKnowledges")
 }
-func (s *memKnowledge) UpdateExpiredAt(context.Context, string, int64) error {
-	panic("test double: KnowledgeStore.UpdateExpiredAt")
+func (s *memKnowledge) UpdateExpiredAt(_ context.Context, knowledgeID string, expiredAt int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expiredAtWrites++
+	for _, row := range s.rows {
+		if row.ID == knowledgeID {
+			row.ExpiredAt = expiredAt
+		}
+	}
+	return nil
+}
+
+func (s *memKnowledge) ExpiredAtWrites() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.expiredAtWrites
+}
+
+func knowledgeMatches(row *types.Knowledge, opts types.GetKnowledgeOptions) bool {
+	if opts.SpaceID != "" && row.SpaceID != opts.SpaceID {
+		return false
+	}
+	if opts.ID != "" && row.ID != opts.ID {
+		return false
+	}
+	if len(opts.IDs) > 0 {
+		found := false
+		for _, id := range opts.IDs {
+			if row.ID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if opts.UserID != "" && row.UserID != opts.UserID {
+		return false
+	}
+	if opts.Resource != nil {
+		if len(opts.Resource.Include) > 0 {
+			found := false
+			for _, id := range opts.Resource.Include {
+				if row.Resource == id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		} else {
+			for _, id := range opts.Resource.Exclude {
+				if row.Resource == id {
+					return false
+				}
+			}
+		}
+	}
+	if opts.Keywords != "" && row.ID != opts.Keywords && !strings.Contains(row.Title, opts.Keywords) {
+		return false
+	}
+	if !opts.IncludeExpired && !opts.ExpiredOnly {
+		if row.ExpiredAt != 0 && row.ExpiredAt <= time.Now().Unix() {
+			return false
+		}
+	}
+	return true
 }
 
 type memVectors struct {
-	mu     sync.Mutex
-	rows   map[string]string
-	writes int
+	mu         sync.Mutex
+	rows       map[string]string
+	resourceOf map[string]string
+	writes     int
 }
 
-func newMemVectors() *memVectors { return &memVectors{rows: map[string]string{}} }
+func newMemVectors() *memVectors {
+	return &memVectors{rows: map[string]string{}, resourceOf: map[string]string{}}
+}
 
 func (s *memVectors) seed(spaceID, knowledgeID, userID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rows[pairKey(spaceID, knowledgeID)] = userID + ":1,2,3"
+}
+
+func (s *memVectors) tagResource(spaceID, knowledgeID, resource string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resourceOf[pairKey(spaceID, knowledgeID)] = resource
 }
 
 func (s *memVectors) Writes() int {
@@ -740,10 +898,17 @@ func (s *memVectors) DeleteAll(context.Context, string) error {
 	s.rows = map[string]string{}
 	return nil
 }
-func (s *memVectors) DeleteByResource(context.Context, string, string) error {
+func (s *memVectors) DeleteByResource(_ context.Context, spaceID, resource string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writes++
+	for key, got := range s.resourceOf {
+		if got != resource || !strings.HasPrefix(key, spaceID+"\x00") {
+			continue
+		}
+		delete(s.rows, key)
+		delete(s.resourceOf, key)
+	}
 	return nil
 }
 func (s *memVectors) ListVectors(context.Context, types.GetVectorsOptions, uint64, uint64) ([]types.Vector, error) {
@@ -934,26 +1099,381 @@ func (s *memMembership) ListSpaceUsers(_ context.Context, spaceID string) ([]str
 	return ids, nil
 }
 
-type memResources struct{}
+type memResources struct {
+	mu   sync.Mutex
+	rows map[string]*types.Resource
+}
+
+func newMemResources() *memResources {
+	return &memResources{rows: map[string]*types.Resource{}}
+}
+
+func (s *memResources) put(row types.Resource) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := row
+	s.rows[pairKey(row.SpaceID, row.ID)] = &cp
+}
+
+func (s *memResources) get(spaceID, id string) (types.Resource, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.rows[pairKey(spaceID, id)]
+	if row == nil {
+		return types.Resource{}, false
+	}
+	return *row, true
+}
+
+func (s *memResources) ids(spaceID string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, row := range s.rows {
+		if spaceID == "" || row.SpaceID == spaceID {
+			out = append(out, row.ID)
+		}
+	}
+	return out
+}
 
 func (s *memResources) GetTable(...interface{}) string { return "resource" }
-func (s *memResources) Create(context.Context, types.Resource) error {
+func (s *memResources) Create(_ context.Context, data types.Resource) error {
+	s.put(data)
 	return nil
 }
 func (s *memResources) GetResource(_ context.Context, spaceID, id string) (*types.Resource, error) {
 	if id == "" || id == types.MEMORY_BACKING_RESOURCE || id == types.DEFAULT_RESOURCE {
 		return nil, sql.ErrNoRows
 	}
-	return &types.Resource{ID: id, SpaceID: spaceID, Title: id}, nil
+	row, ok := s.get(spaceID, id)
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	return &row, nil
 }
-func (s *memResources) Update(context.Context, string, string, string, string, string, int) error {
+func (s *memResources) Update(_ context.Context, spaceID, id, title, desc, tag string, cycle int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.rows[pairKey(spaceID, id)]
+	if row == nil {
+		return sql.ErrNoRows
+	}
+	if title != "" {
+		row.Title = title
+	}
+	row.Description = desc
+	if tag != "" {
+		row.Tag = tag
+	}
+	row.Cycle = cycle
 	return nil
 }
-func (s *memResources) Delete(context.Context, string, string) error { return nil }
-func (s *memResources) DeleteAll(context.Context, string) error      { return nil }
-func (s *memResources) ListResources(_ context.Context, spaceID string, _, _ uint64) ([]types.Resource, error) {
-	return []types.Resource{{ID: "notes", SpaceID: spaceID, Title: "notes"}}, nil
+func (s *memResources) Delete(_ context.Context, spaceID, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.rows, pairKey(spaceID, id))
+	return nil
 }
-func (s *memResources) ListUserResources(context.Context, string, uint64, uint64) ([]types.Resource, error) {
-	return []types.Resource{{ID: "notes", Title: "notes"}}, nil
+func (s *memResources) DeleteAll(_ context.Context, spaceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, row := range s.rows {
+		if row.SpaceID == spaceID {
+			delete(s.rows, key)
+		}
+	}
+	return nil
+}
+func (s *memResources) ListResources(_ context.Context, spaceID string, _, _ uint64) ([]types.Resource, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []types.Resource
+	for _, row := range s.rows {
+		if row.SpaceID == spaceID {
+			out = append(out, *row)
+		}
+	}
+	return out, nil
+}
+func (s *memResources) ListUserResources(_ context.Context, userID string, _, _ uint64) ([]types.Resource, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []types.Resource
+	for _, row := range s.rows {
+		if row.UserID == userID {
+			out = append(out, *row)
+		}
+	}
+	return out, nil
+}
+
+type memChunks struct {
+	mu   sync.Mutex
+	rows map[string]*types.KnowledgeChunk
+}
+
+func newMemChunks() *memChunks { return &memChunks{rows: map[string]*types.KnowledgeChunk{}} }
+
+func (s *memChunks) put(row types.KnowledgeChunk) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := row
+	s.rows[pairKey(row.SpaceID, row.ID)] = &cp
+}
+
+func (s *memChunks) hasKnowledge(knowledgeID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, row := range s.rows {
+		if row.KnowledgeID == knowledgeID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *memChunks) GetTable(...interface{}) string { return "knowledge_chunk" }
+func (s *memChunks) Create(_ context.Context, data types.KnowledgeChunk) error {
+	s.put(data)
+	return nil
+}
+func (s *memChunks) BatchCreate(_ context.Context, data []*types.KnowledgeChunk) error {
+	for _, row := range data {
+		if row != nil {
+			s.put(*row)
+		}
+	}
+	return nil
+}
+func (s *memChunks) Get(_ context.Context, spaceID, _, id string) (*types.KnowledgeChunk, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.rows[pairKey(spaceID, id)]
+	if row == nil {
+		return nil, sql.ErrNoRows
+	}
+	cp := *row
+	return &cp, nil
+}
+func (s *memChunks) Update(context.Context, string, string, string, string) error {
+	return nil
+}
+func (s *memChunks) Delete(_ context.Context, spaceID, _, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.rows, pairKey(spaceID, id))
+	return nil
+}
+func (s *memChunks) DeleteAll(_ context.Context, spaceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, row := range s.rows {
+		if row.SpaceID == spaceID {
+			delete(s.rows, key)
+		}
+	}
+	return nil
+}
+func (s *memChunks) BatchDelete(_ context.Context, spaceID, knowledgeID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, row := range s.rows {
+		if row.SpaceID == spaceID && row.KnowledgeID == knowledgeID {
+			delete(s.rows, key)
+		}
+	}
+	return nil
+}
+func (s *memChunks) BatchDeleteByIDs(_ context.Context, knowledgeIDs []string) error {
+	drop := map[string]struct{}{}
+	for _, id := range knowledgeIDs {
+		drop[id] = struct{}{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, row := range s.rows {
+		if _, ok := drop[row.KnowledgeID]; ok {
+			delete(s.rows, key)
+		}
+	}
+	return nil
+}
+func (s *memChunks) List(_ context.Context, spaceID, knowledgeID string) ([]types.KnowledgeChunk, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []types.KnowledgeChunk
+	for _, row := range s.rows {
+		if row.SpaceID == spaceID && row.KnowledgeID == knowledgeID {
+			out = append(out, *row)
+		}
+	}
+	return out, nil
+}
+
+type memMemories struct {
+	mu   sync.Mutex
+	rows map[string]*types.Memory
+}
+
+func newMemMemories() *memMemories { return &memMemories{rows: map[string]*types.Memory{}} }
+
+func (s *memMemories) put(row types.Memory) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := row
+	s.rows[pairKey(row.SpaceID, row.ID)] = &cp
+}
+
+func (s *memMemories) has(spaceID, id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rows[pairKey(spaceID, id)] != nil
+}
+
+func (s *memMemories) GetTable(...interface{}) string { return "memory" }
+func (s *memMemories) Create(_ context.Context, data types.Memory) error {
+	s.put(data)
+	return nil
+}
+func (s *memMemories) Get(_ context.Context, spaceID, id string) (*types.Memory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.rows[pairKey(spaceID, id)]
+	if row == nil {
+		return nil, sql.ErrNoRows
+	}
+	cp := *row
+	return &cp, nil
+}
+func (s *memMemories) GetByKnowledgeID(_ context.Context, spaceID, knowledgeID string) (*types.Memory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, row := range s.rows {
+		if row.SpaceID == spaceID && row.KnowledgeID == knowledgeID {
+			cp := *row
+			return &cp, nil
+		}
+	}
+	return nil, sql.ErrNoRows
+}
+func (s *memMemories) Update(context.Context, string, string, types.UpdateMemoryArgs) error {
+	return nil
+}
+func (s *memMemories) Delete(_ context.Context, spaceID, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.rows, pairKey(spaceID, id))
+	return nil
+}
+func (s *memMemories) DeleteByIDs(_ context.Context, spaceID string, ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		delete(s.rows, pairKey(spaceID, id))
+	}
+	return nil
+}
+func (s *memMemories) DeleteAll(_ context.Context, spaceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, row := range s.rows {
+		if row.SpaceID == spaceID {
+			delete(s.rows, key)
+		}
+	}
+	return nil
+}
+func (s *memMemories) List(_ context.Context, opts types.GetMemoryOptions, _, _ uint64) ([]types.Memory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	want := map[string]struct{}{}
+	for _, id := range opts.KnowledgeIDs {
+		want[id] = struct{}{}
+	}
+	var out []types.Memory
+	for _, row := range s.rows {
+		if opts.SpaceID != "" && row.SpaceID != opts.SpaceID {
+			continue
+		}
+		if len(want) > 0 {
+			if _, ok := want[row.KnowledgeID]; !ok {
+				continue
+			}
+		}
+		out = append(out, *row)
+	}
+	return out, nil
+}
+func (s *memMemories) Total(ctx context.Context, opts types.GetMemoryOptions) (uint64, error) {
+	list, err := s.List(ctx, opts, 0, 0)
+	return uint64(len(list)), err
+}
+
+type memBindings struct{}
+
+func (memBindings) GetTable(...interface{}) string                    { return "memory_binding" }
+func (memBindings) Create(context.Context, types.MemoryBinding) error { return nil }
+func (memBindings) Update(context.Context, string, string, types.MemoryBinding) error {
+	return nil
+}
+func (memBindings) Delete(context.Context, string, string) error { return nil }
+func (memBindings) DeleteByMemoryIDs(context.Context, string, []string) error {
+	return nil
+}
+func (memBindings) DeleteAll(context.Context, string) error { return nil }
+func (memBindings) List(context.Context, types.GetMemoryBindingOptions, uint64, uint64) ([]types.MemoryBinding, error) {
+	return nil, nil
+}
+
+type memEdges struct{}
+
+func (memEdges) GetTable(...interface{}) string                 { return "memory_edge" }
+func (memEdges) Create(context.Context, types.MemoryEdge) error { return nil }
+func (memEdges) Delete(context.Context, string, string) error   { return nil }
+func (memEdges) DeleteByMemoryIDs(context.Context, string, []string) error {
+	return nil
+}
+func (memEdges) DeleteAll(context.Context, string) error { return nil }
+func (memEdges) List(context.Context, types.GetMemoryEdgeOptions, uint64, uint64) ([]types.MemoryEdge, error) {
+	return nil, nil
+}
+
+func installNoopTx(provider *sqlstore.Provider) {
+	db, err := sql.Open("quka-contract-tx", "")
+	if err != nil {
+		panic(err)
+	}
+	sp := &pkgsql.SqlProvider{}
+	setUnexported(sp, "master", sqlx.NewDb(db, "quka-contract-tx"))
+	setUnexported(provider, "SqlProvider", sp)
+}
+
+type txDriver struct{}
+
+func (txDriver) Open(string) (driver.Conn, error) { return txConn{}, nil }
+
+type txConn struct{}
+
+func (txConn) Prepare(string) (driver.Stmt, error) { return txStmt{}, nil }
+func (txConn) Close() error                        { return nil }
+func (txConn) Begin() (driver.Tx, error)           { return txTx{}, nil }
+func (txConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return txTx{}, nil
+}
+
+type txTx struct{}
+
+func (txTx) Commit() error   { return nil }
+func (txTx) Rollback() error { return nil }
+
+type txStmt struct{}
+
+func (txStmt) Close() error  { return nil }
+func (txStmt) NumInput() int { return -1 }
+func (txStmt) Exec([]driver.Value) (driver.Result, error) {
+	return driver.RowsAffected(0), nil
+}
+func (txStmt) Query([]driver.Value) (driver.Rows, error) {
+	return nil, sql.ErrNoRows
 }

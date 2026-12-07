@@ -24,7 +24,7 @@ type UpdateKnowledgeInput struct {
 	Content  string   `json:"content,omitempty" jsonschema:"Full markdown replacement of the body. Omit or leave empty to keep the stored body. Limited to 500000 UTF-8 bytes."`
 	Title    string   `json:"title,omitempty" jsonschema:"Replacement title. Not counted toward the content byte limit."`
 	Tags     []string `json:"tags,omitempty" jsonschema:"Replacement tags. Not counted toward the content byte limit."`
-	Resource string   `json:"resource,omitempty" jsonschema:"Resource id. __memory__ is forbidden. Not counted toward the content byte limit."`
+	Resource string   `json:"resource,omitempty" jsonschema:"Resource id to bind. Omit it to leave the stored binding unchanged, even when that id is no longer in the table. Pass knowledge for the virtual default category, which is not a stored row. Any other id must already exist; writing a missing id, including the same missing id again, is rejected. This argument is the only rebind input; an omitted value does not read X-Resource. __memory__ is not allowed. Not counted toward the content byte limit."`
 }
 
 // UpdateKnowledgeOutput does not include the knowledge body. Callers that
@@ -153,14 +153,22 @@ func RegisterUpdateKnowledgeTool(server *mcp.Server, core *core.Core) {
 	handler := NewUpdateKnowledgeHandler(core)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "update_knowledge",
-		Description: "Update a knowledge entry you authored in the current space. At least one of content, title, tags, or resource is required. content is a full markdown replacement and is reprocessed; omit it to change metadata without clearing the body or re-running summarization. Content is limited to 500000 UTF-8 bytes before encryption and is rejected, not truncated. resource __memory__ is forbidden. The response does not include the body; call get_knowledge for the full text and do not write a blocks preview back. Viewers can update their own entries. Editors cannot update another author's entry through this tool.",
+		Description: "Update a knowledge entry you authored in the current space. At least one of content, title, tags, or resource is required. content is a full markdown replacement and is reprocessed; omit it to change metadata without clearing the body or re-running summarization. Content is limited to 500000 UTF-8 bytes before encryption and is rejected, not truncated. resource is a resource id. Omit it to leave the current binding unchanged, including a legacy id that is no longer stored. Pass knowledge for the virtual default category, which is not a stored row. A non-default id must already exist; if it does not, the call is rejected so you can list_resources or create_resource first. Rebinding to another existing id or back to knowledge is allowed. An omitted resource does not read X-Resource. resource __memory__ is not allowed. The response does not include the body; call get_knowledge for the full text and do not write a blocks preview back. Viewers can update their own entries. Editors cannot update another author's entry through this tool.",
 	}, handler.Handle)
 }
 
 func requireMCPEditPermission(ctx context.Context, appCore *core.Core, userID, spaceID string) error {
+	return requireMCPSpacePermission(ctx, appCore, userID, spaceID, srv.PermissionEdit)
+}
+
+func requireMCPViewPermission(ctx context.Context, appCore *core.Core, userID, spaceID string) error {
+	return requireMCPSpacePermission(ctx, appCore, userID, spaceID, srv.PermissionView)
+}
+
+func requireMCPSpacePermission(ctx context.Context, appCore *core.Core, userID, spaceID, permission string) error {
 	membership, err := appCore.Store().UserSpaceStore().GetUserSpaceRole(ctx, userID, spaceID)
-	if err != nil || membership == nil || !appCore.Srv().RBAC().CheckPermission(membership.Role, srv.PermissionEdit) {
-		return errors.New("mcp.create_knowledge.permission", i18n.ERROR_PERMISSION_DENIED, fmt.Errorf("permission denied: PermissionEdit is required")).Code(http.StatusForbidden)
+	if err != nil || membership == nil || !appCore.Srv().RBAC().CheckPermission(membership.Role, permission) {
+		return errors.New("mcp.create_knowledge.permission", i18n.ERROR_PERMISSION_DENIED, fmt.Errorf("permission denied: %s is required", permission)).Code(http.StatusForbidden)
 	}
 	return nil
 }

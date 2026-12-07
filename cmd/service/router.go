@@ -310,6 +310,7 @@ func setupHttpRouter(s *handler.HttpSrv) {
 			resource.GET("", s.GetResource)
 			resource.GET("/list", s.ListResource)
 
+			resource.Use(middleware.VerifySpaceIDPermission(s.Core, srv.PermissionEdit))
 			resource.Use(spaceLimit("resource"))
 			resource.POST("", s.CreateResource)
 			resource.PUT("", s.UpdateResource)
