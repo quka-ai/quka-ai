@@ -305,6 +305,12 @@ func (l *KnowledgeLogic) Update(spaceID, id string, args types.UpdateKnowledgeAr
 	if isMemoryBackingKnowledge(oldKnowledge) {
 		return errors.New("KnowledgeLogic.Update.MemoryBackingKnowledge", i18n.ERROR_NOT_FOUND, nil).Code(http.StatusNotFound)
 	}
+	// 只校验本次要写入的 resource。未传该字段时，库里已有的幽灵 id 保持原样。
+	if args.Resource != "" {
+		if err := l.validateBindableResource(spaceID, args.Resource, false); err != nil {
+			return err
+		}
+	}
 
 	// len == 0 covers an omitted body and an explicit empty string. Encrypting
 	// that empty plaintext writes a 32-byte IV ciphertext when encryption is on,
@@ -741,9 +747,12 @@ func UpdateFilesToDelete(ctx context.Context, core *core.Core, spaceID string, c
 	return nil
 }
 
-func (l *KnowledgeLogic) insertContent(isSync bool, autoRegisterMemory bool, spaceID, resource string, kind types.KnowledgeKind, content types.KnowledgeContent, contentType types.KnowledgeContentType, source types.KnowledgeSource, sourceRef string) (string, error) {
+func (l *KnowledgeLogic) insertContent(isSync bool, autoRegisterMemory bool, spaceID, resource string, kind types.KnowledgeKind, content types.KnowledgeContent, contentType types.KnowledgeContentType, source types.KnowledgeSource, sourceRef string, allowMemoryBacking bool) (string, error) {
 	if resource == "" {
 		resource = types.DEFAULT_RESOURCE
+	}
+	if err := l.validateBindableResource(spaceID, resource, allowMemoryBacking); err != nil {
+		return "", err
 	}
 
 	var (
@@ -848,19 +857,20 @@ const (
 )
 
 func (l *KnowledgeLogic) InsertContentAsync(spaceID, resource string, kind types.KnowledgeKind, content types.KnowledgeContent, contentType types.KnowledgeContentType) (string, error) {
-	return l.insertContent(InserTypeAsync, false, spaceID, resource, kind, content, contentType, types.KNOWLEDGE_SOURCE_PLATFORM, "")
+	return l.insertContent(InserTypeAsync, false, spaceID, resource, kind, content, contentType, types.KNOWLEDGE_SOURCE_PLATFORM, "", false)
 }
 
 func (l *KnowledgeLogic) InsertContentAsyncWithSource(spaceID, resource string, kind types.KnowledgeKind, content types.KnowledgeContent, contentType types.KnowledgeContentType, source types.KnowledgeSource, sourceRef string) (string, error) {
-	return l.insertContent(InserTypeAsync, false, spaceID, resource, kind, content, contentType, source, sourceRef)
+	return l.insertContent(InserTypeAsync, false, spaceID, resource, kind, content, contentType, source, sourceRef, false)
 }
 
 func (l *KnowledgeLogic) InsertContentAsyncWithSourceWithoutMemory(spaceID, resource string, kind types.KnowledgeKind, content types.KnowledgeContent, contentType types.KnowledgeContentType, source types.KnowledgeSource, sourceRef string) (string, error) {
-	return l.insertContent(InserTypeAsync, false, spaceID, resource, kind, content, contentType, source, sourceRef)
+	// 记忆层自己的背板写入仍走这里。对外的 knowledge 创建不开放这条豁免。
+	return l.insertContent(InserTypeAsync, false, spaceID, resource, kind, content, contentType, source, sourceRef, true)
 }
 
 func (l *KnowledgeLogic) InsertContent(spaceID, resource string, kind types.KnowledgeKind, content types.KnowledgeContent, contentType types.KnowledgeContentType) (string, error) {
-	return l.insertContent(InserTypeSync, false, spaceID, resource, kind, content, contentType, types.KNOWLEDGE_SOURCE_PLATFORM, "")
+	return l.insertContent(InserTypeSync, false, spaceID, resource, kind, content, contentType, types.KNOWLEDGE_SOURCE_PLATFORM, "", false)
 	// sw := mark.NewSensitiveWork()
 	// content = sw.Do(content)
 
@@ -952,6 +962,31 @@ func (l *KnowledgeLogic) processKnowledgeAsync(knowledge types.Knowledge) error 
 		}
 	}
 
+	return nil
+}
+
+// validateBindableResource 校验即将写入的 knowledge.resource。
+// 空值和默认分类 knowledge 是虚拟分类，不必先有表行。
+// 其它 id 必须已经在当前空间的 resource 表中。显式再写同一个不存在的 id 也拒绝。
+// allowMemoryBacking 只给记忆层内部写入使用。
+func (l *KnowledgeLogic) validateBindableResource(spaceID, resource string, allowMemoryBacking bool) error {
+	if resource == "" || resource == types.DEFAULT_RESOURCE {
+		return nil
+	}
+	if resource == types.MEMORY_BACKING_RESOURCE {
+		if allowMemoryBacking {
+			return nil
+		}
+		return errors.New("KnowledgeLogic.validateBindableResource", i18n.ERROR_NOT_FOUND, fmt.Errorf("resource is not allowed")).Code(http.StatusNotFound)
+	}
+
+	row, err := l.core.Store().ResourceStore().GetResource(l.ctx, spaceID, resource)
+	if err != nil && err != sql.ErrNoRows {
+		return errors.New("KnowledgeLogic.validateBindableResource.GetResource", i18n.ERROR_INTERNAL, err)
+	}
+	if row == nil {
+		return errors.New("KnowledgeLogic.validateBindableResource", i18n.ERROR_NOT_FOUND, fmt.Errorf("resource not found")).Code(http.StatusNotFound)
+	}
 	return nil
 }
 

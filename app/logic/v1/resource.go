@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -31,8 +32,11 @@ func (l *ResourceLogic) CreateResource(spaceID, userID, id, title, desc, tag str
 		title = id
 	}
 
-	if id == "knowledge" || title == "knowledge" {
+	if id == types.DEFAULT_RESOURCE || title == types.DEFAULT_RESOURCE {
 		return errors.New("ResourceLogic.CreateResource.InvalidWord", i18n.ERROR_EXIST, nil).Code(http.StatusForbidden)
+	}
+	if id == types.MEMORY_BACKING_RESOURCE || title == types.MEMORY_BACKING_RESOURCE {
+		return errors.New("ResourceLogic.CreateResource.Reserved", i18n.ERROR_NOT_FOUND, fmt.Errorf("resource is not allowed")).Code(http.StatusNotFound)
 	}
 
 	exist, err := l.core.Store().ResourceStore().GetResource(l.ctx, spaceID, id)
@@ -61,33 +65,43 @@ func (l *ResourceLogic) CreateResource(spaceID, userID, id, title, desc, tag str
 	return nil
 }
 
+// Delete 解绑删除（D2）：先把该资源下的 knowledge 改绑到默认分类，再删资源行。
+// 正文、向量、chunk 和已注册 memory 都保留。默认分类和保留字不能从这里删除。
 func (l *ResourceLogic) Delete(spaceID, id string) error {
+	if id == types.DEFAULT_RESOURCE || id == types.MEMORY_BACKING_RESOURCE {
+		return errors.New("ResourceLogic.Delete.Reserved", i18n.ERROR_NOT_FOUND, fmt.Errorf("resource is not allowed")).Code(http.StatusNotFound)
+	}
+
+	row, err := l.core.Store().ResourceStore().GetResource(l.ctx, spaceID, id)
+	if err != nil && err != sql.ErrNoRows {
+		return errors.New("ResourceLogic.Delete.ResourceStore.GetResource", i18n.ERROR_INTERNAL, err)
+	}
+	if row == nil {
+		return errors.New("ResourceLogic.Delete.NotFound", i18n.ERROR_NOT_FOUND, fmt.Errorf("resource not found")).Code(http.StatusNotFound)
+	}
+
 	return l.core.Store().Transaction(l.ctx, func(ctx context.Context) error {
 		knowledgeIDs, err := l.core.Store().KnowledgeStore().ListKnowledgeIDs(ctx, types.GetKnowledgeOptions{
 			Resource: &types.ResourceQuery{
 				Include: []string{id},
 			},
-			SpaceID: spaceID,
+			SpaceID:        spaceID,
+			IncludeExpired: true,
 		}, types.NO_PAGINATION, types.NO_PAGINATION)
-
-		if err != nil {
-			return errors.New("ResourceLogic.Delete.KnowledgeStore.ListKnowledges", i18n.ERROR_INTERNAL, err)
+		if err != nil && err != sql.ErrNoRows {
+			return errors.New("ResourceLogic.Delete.KnowledgeStore.ListKnowledgeIDs", i18n.ERROR_INTERNAL, err)
 		}
 
-		if err = l.core.Store().KnowledgeStore().BatchDelete(ctx, knowledgeIDs); err != nil {
-			return errors.New("ResourceLogic.Delete.KnowledgeStore.BatchDelete", i18n.ERROR_INTERNAL, err)
-		}
-
-		if err = l.core.Store().KnowledgeChunkStore().BatchDeleteByIDs(ctx, knowledgeIDs); err != nil {
-			return errors.New("ResourceLogic.Delete.KnowledgeChunkStore.BatchDeleteByIDs", i18n.ERROR_INTERNAL, err)
-		}
-
-		if err = l.core.Store().VectorStore().DeleteByResource(ctx, spaceID, id); err != nil {
-			return errors.New("ResourceLogic.Delete.VectorStore.DeleteByResource", i18n.ERROR_INTERNAL, err)
-		}
-
-		if err = NewKnowledgeLogic(l.ctx, l.core).deleteRegisteredMemoriesByKnowledgeIDs(ctx, spaceID, knowledgeIDs); err != nil {
-			return err
+		for _, knowledgeID := range knowledgeIDs {
+			if err = l.core.Store().KnowledgeStore().Update(ctx, spaceID, knowledgeID, types.UpdateKnowledgeArgs{
+				Resource: types.DEFAULT_RESOURCE,
+			}); err != nil {
+				return errors.New("ResourceLogic.Delete.KnowledgeStore.Update", i18n.ERROR_INTERNAL, err)
+			}
+			// 默认分类不过期，解绑后清掉原来的过期时间。
+			if err = l.core.Store().KnowledgeStore().UpdateExpiredAt(ctx, knowledgeID, 0); err != nil {
+				return errors.New("ResourceLogic.Delete.KnowledgeStore.UpdateExpiredAt", i18n.ERROR_INTERNAL, err)
+			}
 		}
 
 		if err = l.core.Store().ResourceStore().Delete(ctx, spaceID, id); err != nil {
@@ -95,7 +109,6 @@ func (l *ResourceLogic) Delete(spaceID, id string) error {
 		}
 		return nil
 	})
-
 }
 
 func (l *ResourceLogic) Update(spaceID, id, title, desc, tag string, cycle int) error {

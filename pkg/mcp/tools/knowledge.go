@@ -27,7 +27,7 @@ const mcpKnowledgeContentByteLimit = 500_000
 type CreateKnowledgeInput struct {
 	Content     string   `json:"content" jsonschema:"The content of the knowledge (markdown or plain text)"`
 	ContentType string   `json:"content_type,omitempty" jsonschema:"Content format type (markdown or blocks)"`
-	Resource    string   `json:"resource,omitempty" jsonschema:"Resource identifier, e.g., 'knowledge'"`
+	Resource    string   `json:"resource,omitempty" jsonschema:"Resource id. This argument wins over the X-Resource header; the header is used only when resource is omitted. Omit it or pass knowledge to bind the virtual default category, which is not a stored row. A non-default id must already exist. __memory__ is not allowed."`
 	Kind        string   `json:"kind,omitempty" jsonschema:"Type of knowledge (text, image, video, or url)"`
 	Title       string   `json:"title,omitempty" jsonschema:"Optional title for the knowledge"`
 	Tags        []string `json:"tags,omitempty" jsonschema:"Optional tags for categorization"`
@@ -236,7 +236,7 @@ func RegisterCreateKnowledgeTool(server *mcp.Server, core *core.Core) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "create_knowledge",
-		Description: "Create a new knowledge entry in QukaAI. The knowledge will be processed asynchronously (summarization and embedding) in the background. IMPORTANT: Content must be in standard markdown format with proper structure (headings, lists, code blocks, etc.). Requires PermissionEdit in the space (chief, admin, or editor). Content is limited to 500000 UTF-8 bytes before encryption; longer content is rejected and not truncated.",
+		Description: "Create a new knowledge entry in QukaAI. The knowledge will be processed asynchronously (summarization and embedding) in the background. IMPORTANT: Content must be in standard markdown format with proper structure (headings, lists, code blocks, etc.). Requires PermissionEdit in the space (chief, admin, or editor). Content is limited to 500000 UTF-8 bytes before encryption; longer content is rejected and not truncated. resource is a resource id and wins over the X-Resource header; the header is used only when resource is omitted. Omit resource or pass knowledge to bind the virtual default category, which is not stored as a row. A non-default id must already exist, or the call is rejected so you can list_resources or create_resource first. resource __memory__ is not allowed. Space comes only from the authenticated context.",
 	}, handler.Handle)
 }
 
