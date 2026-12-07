@@ -91,11 +91,23 @@ func (h *UpdateKnowledgeHandler) Handle(
 	updateArgs := types.UpdateKnowledgeArgs{}
 	fields := make([]string, 0, 4)
 	contentChanged := false
-	if hasContent && args.Content != string(existing.Content) {
-		updateArgs.Content = types.KnowledgeContent(args.Content)
-		updateArgs.ContentType = types.KNOWLEDGE_CONTENT_TYPE_MARKDOWN
-		contentChanged = true
-		fields = append(fields, "content")
+	if hasContent {
+		// Compare against the stored plaintext, not the presigned get view.
+		// KnowledgeLogic.Update uses the same bytes to decide whether to reprocess.
+		stored, storeErr := h.core.Store().KnowledgeStore().GetKnowledge(ctx, spaceID, args.ID)
+		if storeErr != nil || stored == nil {
+			return nil, UpdateKnowledgeOutput{}, errors.New("mcp.update_knowledge.get", i18n.ERROR_NOT_FOUND, storeErr).Code(http.StatusNotFound)
+		}
+		plain, decErr := h.core.DecryptData(stored.Content)
+		if decErr != nil {
+			return nil, UpdateKnowledgeOutput{}, errors.New("mcp.update_knowledge.decrypt", i18n.ERROR_INTERNAL, decErr)
+		}
+		if args.Content != string(plain) {
+			updateArgs.Content = types.KnowledgeContent(args.Content)
+			updateArgs.ContentType = types.KNOWLEDGE_CONTENT_TYPE_MARKDOWN
+			contentChanged = true
+			fields = append(fields, "content")
+		}
 	}
 	if hasTitle {
 		updateArgs.Title = args.Title
