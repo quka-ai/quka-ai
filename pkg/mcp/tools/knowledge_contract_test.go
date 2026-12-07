@@ -332,13 +332,14 @@ func TestMCPUpdateKnowledge_RoleMatrix(t *testing.T) {
 	}
 
 	t.Run("non_member", func(t *testing.T) {
+		before := w.knowledge.mustGet(mcpSpace, "k-viewer")
 		_, err := w.dial(t, "Bearer token-outsider", mcpSpace, "")
 		if err == nil || !strings.Contains(err.Error(), "401") {
 			t.Fatalf("non-member connect error = %v, want HTTP 401", err)
 		}
 		got := w.knowledge.mustGet(mcpSpace, "k-viewer")
-		if got.Title != "title-k-viewer" {
-			t.Fatal("non-member changed a knowledge title")
+		if got.Title != before.Title {
+			t.Fatalf("non-member changed title from %q to %q", before.Title, got.Title)
 		}
 	})
 }
