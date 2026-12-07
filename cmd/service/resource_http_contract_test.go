@@ -270,33 +270,56 @@ func TestHTTPKnowledge_AllowsDefaultAndExistingResource(t *testing.T) {
 }
 
 func TestHTTPKnowledge_RejectsUnknownAndMemoryResource(t *testing.T) {
-	w := newHTTPWorld(t)
 	for _, resource := range []string{"missing-res", types.MEMORY_BACKING_RESOURCE} {
-		before := w.knowledge.count()
-		rec := w.do(t, "token-editor", http.MethodPost, "/"+httpSpace+"/knowledge", map[string]any{
-			"content": "nope", "content_type": "markdown", "async": true, "resource": resource,
+		resource := resource
+		t.Run("create_"+resource, func(t *testing.T) {
+			w := newHTTPWorld(t)
+			before := w.knowledge.count()
+			rec := w.do(t, "token-editor", http.MethodPost, "/"+httpSpace+"/knowledge", map[string]any{
+				"content": "nope", "content_type": "markdown", "async": true, "resource": resource,
+			})
+			if rec.Code == http.StatusOK {
+				t.Fatalf("HTTP create accepted resource %s: %s", resource, rec.Body.String())
+			}
+			if w.knowledge.count() != before {
+				t.Fatalf("rejected HTTP create stored a row for %s", resource)
+			}
+			if leaksHTTPBacking(rec.Body.String()) {
+				t.Fatalf("error leaked the backing store: %s", rec.Body.String())
+			}
+		})
+	}
+
+	t.Run("update_memory", func(t *testing.T) {
+		w := newHTTPWorld(t)
+		w.seedKnowledge("k1", "editor", types.DEFAULT_RESOURCE, "body", 0)
+		rec := w.do(t, "token-editor", http.MethodPut, "/"+httpSpace+"/knowledge", map[string]any{
+			"id": "k1", "resource": types.MEMORY_BACKING_RESOURCE,
 		})
 		if rec.Code == http.StatusOK {
-			t.Fatalf("HTTP create accepted resource %s: %s", resource, rec.Body.String())
-		}
-		if w.knowledge.count() != before {
-			t.Fatalf("rejected HTTP create stored a row for %s", resource)
+			t.Fatal("HTTP update accepted resource __memory__")
 		}
 		if leaksHTTPBacking(rec.Body.String()) {
 			t.Fatalf("error leaked the backing store: %s", rec.Body.String())
 		}
-	}
-
-	w.seedKnowledge("k1", "editor", types.DEFAULT_RESOURCE, "body", 0)
-	rec := w.do(t, "token-editor", http.MethodPut, "/"+httpSpace+"/knowledge", map[string]any{
-		"id": "k1", "resource": "missing-res",
+		if w.knowledge.mustGet(httpSpace, "k1").Resource == types.MEMORY_BACKING_RESOURCE {
+			t.Fatal("rejected HTTP update wrote __memory__")
+		}
 	})
-	if rec.Code == http.StatusOK {
-		t.Fatal("HTTP update accepted a nonexistent resource")
-	}
-	if w.knowledge.mustGet(httpSpace, "k1").Resource != types.DEFAULT_RESOURCE {
-		t.Fatal("rejected HTTP update changed the resource")
-	}
+
+	t.Run("update_missing", func(t *testing.T) {
+		w := newHTTPWorld(t)
+		w.seedKnowledge("k1", "editor", types.DEFAULT_RESOURCE, "body", 0)
+		rec := w.do(t, "token-editor", http.MethodPut, "/"+httpSpace+"/knowledge", map[string]any{
+			"id": "k1", "resource": "missing-res",
+		})
+		if rec.Code == http.StatusOK {
+			t.Fatal("HTTP update accepted a nonexistent resource")
+		}
+		if w.knowledge.mustGet(httpSpace, "k1").Resource != types.DEFAULT_RESOURCE {
+			t.Fatal("rejected HTTP update changed the resource")
+		}
+	})
 }
 
 func TestHTTPKnowledge_GhostReadAndTitleUpdateStay(t *testing.T) {

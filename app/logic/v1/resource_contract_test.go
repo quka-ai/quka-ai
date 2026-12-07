@@ -90,33 +90,38 @@ func TestKnowledgeLogic_RejectsUnknownResourceOnCreateAndUpdate(t *testing.T) {
 }
 
 func TestKnowledgeLogic_RejectsMemoryResourceWithoutStoreLeak(t *testing.T) {
-	w := newResourceWorld(t)
-	_, err := w.knowledgeLogic("author").InsertContentAsync(
-		w.space, types.MEMORY_BACKING_RESOURCE, types.KnowledgeKind("text"),
-		types.KnowledgeContent("nope"), types.KNOWLEDGE_CONTENT_TYPE_MARKDOWN,
-	)
-	if err == nil {
-		t.Fatal("create accepted resource __memory__")
-	}
-	if w.knowledge.countResource(w.space, types.MEMORY_BACKING_RESOURCE) != 0 {
-		t.Fatal("rejected __memory__ create stored a row")
-	}
-	if leaksBackingStore(err.Error()) || !resourceClientError(err) {
-		t.Fatalf("error = %v, want not allowed/not found without describing the backing store", err)
-	}
+	t.Run("create", func(t *testing.T) {
+		w := newResourceWorld(t)
+		_, err := w.knowledgeLogic("author").InsertContentAsync(
+			w.space, types.MEMORY_BACKING_RESOURCE, types.KnowledgeKind("text"),
+			types.KnowledgeContent("nope"), types.KNOWLEDGE_CONTENT_TYPE_MARKDOWN,
+		)
+		if err == nil {
+			t.Fatal("create accepted resource __memory__")
+		}
+		if w.knowledge.countResource(w.space, types.MEMORY_BACKING_RESOURCE) != 0 {
+			t.Fatal("rejected __memory__ create stored a row")
+		}
+		if leaksBackingStore(err.Error()) || !resourceClientError(err) {
+			t.Fatalf("error = %v, want not allowed/not found without describing the backing store", err)
+		}
+	})
 
-	w.seedKnowledge("k1", "author", types.DEFAULT_RESOURCE, "body", 0)
-	err = w.knowledgeLogic("author").Update(w.space, "k1", types.UpdateKnowledgeArgs{Resource: types.MEMORY_BACKING_RESOURCE})
-	if err == nil {
-		t.Fatal("update accepted resource __memory__")
-	}
-	if leaksBackingStore(err.Error()) {
-		t.Fatalf("update error leaked the backing store: %v", err)
-	}
-	got := w.knowledge.mustGet(w.space, "k1")
-	if got.Resource == types.MEMORY_BACKING_RESOURCE {
-		t.Fatal("rejected update still wrote __memory__")
-	}
+	t.Run("update", func(t *testing.T) {
+		w := newResourceWorld(t)
+		w.seedKnowledge("k1", "author", types.DEFAULT_RESOURCE, "body", 0)
+		err := w.knowledgeLogic("author").Update(w.space, "k1", types.UpdateKnowledgeArgs{Resource: types.MEMORY_BACKING_RESOURCE})
+		if err == nil {
+			t.Fatal("update accepted resource __memory__")
+		}
+		if leaksBackingStore(err.Error()) {
+			t.Fatalf("update error leaked the backing store: %v", err)
+		}
+		got := w.knowledge.mustGet(w.space, "k1")
+		if got.Resource == types.MEMORY_BACKING_RESOURCE {
+			t.Fatal("rejected update still wrote __memory__")
+		}
+	})
 }
 
 func TestKnowledgeLogic_GhostReadListAndUnchangedUpdate(t *testing.T) {
