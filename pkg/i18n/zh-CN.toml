@@ -141,3 +141,11 @@ other = "AI配置重载成功"
 ['message.ai.usage.update.success']
 one = "AI使用配置更新成功"
 other = "AI使用配置更新成功"
+
+['error.pi.tool_rejected']
+one = "Pi 会话未启动：工具列表里有 MCP 白名单以外的工具"
+other = "Pi 会话未启动：工具列表里有 MCP 白名单以外的工具"
+
+['error.pi.unavailable']
+one = "Pi 会话不可用"
+other = "Pi 会话不可用"

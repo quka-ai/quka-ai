@@ -13,6 +13,7 @@ import (
 
 	"github.com/quka-ai/quka-ai/app/store"
 	"github.com/quka-ai/quka-ai/pkg/auth"
+	"github.com/quka-ai/quka-ai/pkg/pi"
 	"github.com/quka-ai/quka-ai/pkg/types"
 	"github.com/quka-ai/quka-ai/pkg/types/protocol"
 	"github.com/quka-ai/quka-ai/pkg/utils"
@@ -164,11 +165,52 @@ func (a *SimpleAuthHandler) OnSubscribe(ctx context.Context, client *centrifuge.
 		if session == nil || session.UserID != userID {
 			return centrifuge.SubscribeReply{}, centrifuge.ErrorPermissionDenied
 		}
+	case strings.HasPrefix(channel, protocol.PiSessionTopicPrefix):
+		// /pi_session/{spaceID}/{piSessionID} is explicit. Do not fall through
+		// to the unknown-prefix branch, which only warns and then allows.
+		return a.authorizePiSession(userID, channel)
 	default:
 		slog.Warn("Unknown channel prefix, please add permission check", slog.String("channel", channel))
 	}
 
 	// 临时方案：允许所有订阅
 	// TODO: 实现真正的权限验证
+	return centrifuge.SubscribeReply{}, nil
+}
+
+// authorizePiSession allows /pi_session/{spaceID}/{piSessionID} only for the
+// session owner who still has a role in that space. Unknown and incomplete
+// channels are denied with centrifuge.ErrorPermissionDenied (103).
+func (a *SimpleAuthHandler) authorizePiSession(userID, channel string) (centrifuge.SubscribeReply, error) {
+	spaceID, sessionID, ok := protocol.ParsePiSessionChannel(channel)
+	if !ok {
+		slog.Warn("pi session subscribe denied",
+			slog.String("user_id", userID),
+			slog.String("channel", channel),
+			slog.String("reason", "incomplete"))
+		return centrifuge.SubscribeReply{}, centrifuge.ErrorPermissionDenied
+	}
+	owner, found := pi.LookupOwner(spaceID, sessionID)
+	if !found || owner != userID {
+		slog.Warn("pi session subscribe denied",
+			slog.String("user_id", userID),
+			slog.String("channel", channel),
+			slog.String("reason", "not owner"))
+		return centrifuge.SubscribeReply{}, centrifuge.ErrorPermissionDenied
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	defer cancel()
+	role, err := a.Store.UserSpaceStore().GetUserSpaceRole(ctx, userID, spaceID)
+	if err != nil && err != sql.ErrNoRows {
+		return centrifuge.SubscribeReply{}, err
+	}
+	if role == nil {
+		slog.Warn("pi session subscribe denied",
+			slog.String("user_id", userID),
+			slog.String("channel", channel),
+			slog.String("reason", "no space role"))
+		return centrifuge.SubscribeReply{}, centrifuge.ErrorPermissionDenied
+	}
 	return centrifuge.SubscribeReply{}, nil
 }

@@ -137,3 +137,11 @@ other = "AI configuration reloaded successfully"
 ['message.ai.usage.update.success']
 one = "AI usage configuration updated successfully"
 other = "AI usage configuration updated successfully"
+
+['error.pi.tool_rejected']
+one = "Pi session was not started because a tool outside the MCP allowlist is available"
+other = "Pi session was not started because a tool outside the MCP allowlist is available"
+
+['error.pi.unavailable']
+one = "Pi session is unavailable"
+other = "Pi session is unavailable"

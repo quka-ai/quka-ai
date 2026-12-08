@@ -317,6 +317,16 @@ func setupHttpRouter(s *handler.HttpSrv) {
 			resource.DELETE("/:resourceid", s.DeleteResource)
 		}
 
+		// Pi 对话层：HTTP 上行（创建 / prompt / abort）+ Centrifuge 下行。
+		// 门槛与站内 chat 相同，是 PermissionMember，不是 PermissionView / PermissionEdit。
+		piSession := authed.Group("/:spaceid/pi/sessions")
+		piSession.Use(middleware.VerifySpaceIDPermission(s.Core, srv.PermissionMember))
+		{
+			piSession.POST("", s.CreatePiSession)
+			piSession.POST("/:id/prompt", s.PromptPiSession)
+			piSession.POST("/:id/abort", s.AbortPiSession)
+		}
+
 		chat := authed.Group("/:spaceid/chat")
 		{
 			chat.Use(middleware.VerifySpaceIDPermission(s.Core, srv.PermissionMember))

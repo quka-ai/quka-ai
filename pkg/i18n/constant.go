@@ -47,6 +47,8 @@ const (
 	ERROR_MODEL_THINKING_NOT_SUPPORTED           = "error.model.thinking.not_supported"
 	ERROR_MODEL_THINKING_REQUIRED                = "error.model.thinking.required"
 	ERROR_AI_THINKING_MODEL_NOT_FOUND            = "error.ai.thinking_model.not_found"
+	ERROR_PI_TOOL_REJECTED                       = "error.pi.tool_rejected"
+	ERROR_PI_UNAVAILABLE                         = "error.pi.unavailable"
 
 	MESSAGE_AI_CONFIG_RELOAD_SUCCESS = "message.ai.config.reload.success"
 	MESSAGE_AI_USAGE_UPDATE_SUCCESS  = "message.ai.usage.update.success"
