@@ -10,6 +10,7 @@ import (
 	"github.com/quka-ai/quka-ai/app/core"
 	"github.com/quka-ai/quka-ai/pkg/ai/agents/rag"
 	"github.com/quka-ai/quka-ai/pkg/mcp/auth"
+	"github.com/quka-ai/quka-ai/pkg/mcp/redact"
 	"github.com/quka-ai/quka-ai/pkg/types"
 )
 
@@ -18,7 +19,7 @@ func RegisterSearchKnowledgeTool(server *mcp.Server, core *core.Core) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "search_knowledges",
-		Description: "Search knowledges in user's knowledge base",
+		Description: "Search knowledges in the user's knowledge base. Author $hidden[text] markers in the result are replaced with $hidden[ref:...] before the response is sent. When redaction_session_id is present, call request_sensitive_reveal with the final answer. Do not try to restore the hidden text.",
 	}, handler.Handle)
 }
 
@@ -30,11 +31,14 @@ type SearchKnowledgeInput struct {
 
 // SearchKnowledgeOutput 搜索知识的输出
 type SearchKnowledgeOutput struct {
-	Content      string   `json:"content"`
-	Query        string   `json:"query"`
-	Enhanced     string   `json:"enhanced,omitempty"`
-	Count        int      `json:"count"`
-	KnowledgeIDs []string `json:"knowledge_ids,omitempty"`
+	Content            string   `json:"content"`
+	Query              string   `json:"query"`
+	Enhanced           string   `json:"enhanced,omitempty"`
+	Count              int      `json:"count"`
+	KnowledgeIDs       []string `json:"knowledge_ids,omitempty"`
+	RedactionSessionID string   `json:"redaction_session_id,omitempty"`
+	RedactionOccurred  bool     `json:"redaction_occurred,omitempty"`
+	RedactionCount     int      `json:"redaction_count,omitempty"`
 }
 
 // SearchKnowledgeHandler 搜索知识的处理器
@@ -71,15 +75,23 @@ func (h *SearchKnowledgeHandler) Handle(
 		return nil, SearchKnowledgeOutput{}, fmt.Errorf("failed to handle rag tool: %w", err)
 	}
 
+	redacted, err := redact.Apply(ctx, h.core, userCtx.User, userCtx.Field("space_id"), result.Result)
+	if err != nil {
+		return nil, SearchKnowledgeOutput{}, err
+	}
+
 	return &mcp.CallToolResult{
 			Content: []mcp.Content{
-				&mcp.TextContent{Text: result.Result},
+				&mcp.TextContent{Text: redacted.Content},
 			},
 		}, SearchKnowledgeOutput{
-			Enhanced:     result.EnhanceQuery,
-			Query:        args.Query,
-			Content:      result.Result,
-			Count:        result.Count,
-			KnowledgeIDs: lo.Map(result.Knowledges, func(item *types.PassageInfo, _ int) string { return item.ID }),
+			Enhanced:           result.EnhanceQuery,
+			Query:              args.Query,
+			Content:            redacted.Content,
+			Count:              result.Count,
+			KnowledgeIDs:       lo.Map(result.Knowledges, func(item *types.PassageInfo, _ int) string { return item.ID }),
+			RedactionSessionID: redacted.SessionID,
+			RedactionOccurred:  redacted.Occurred,
+			RedactionCount:     redacted.Count,
 		}, nil
 }

@@ -131,6 +131,10 @@ func setupHttpRouter(s *handler.HttpSrv) {
 			response.APISuccess(c, s.Core.Plugins.Name())
 		})
 		apiV1.GET("/connect", handler.Websocket(s.Core))
+		// Reveal stays outside the login group: a bare session id in the path
+		// must stay 404, while a signed token still requires a logged-in user.
+		apiV1.GET("/redaction/reveal/:token", s.RevealRedaction)
+
 		share := apiV1.Group("/share")
 		{
 			share.GET("/knowledge/:token", s.GetKnowledgeByShareToken)
