@@ -26,15 +26,22 @@ func (s *HttpSrv) RevealRedaction(c *gin.Context) {
 		return
 	}
 
+	// Same order as middleware.Authorization: X-Access-Token first, then
+	// X-Authorization. A present but invalid X-Access-Token is returned as
+	// an error and does not fall back. Cookie and query token are not read.
 	accessToken := c.GetHeader(middleware.ACCESS_TOKEN_HEADER_KEY)
-	if accessToken == "" {
-		response.APIError(c, errors.New("redaction.reveal.unauthorized", i18n.ERROR_UNAUTHORIZED, nil).Code(http.StatusUnauthorized))
-		return
-	}
 	matched, err := middleware.ParseAccessToken(c, accessToken, s.Core)
 	if err != nil {
 		response.APIError(c, err)
 		return
+	}
+	if !matched {
+		authToken := c.GetHeader(middleware.AUTH_TOKEN_HEADER_KEY)
+		matched, err = middleware.ParseAuthToken(c, authToken, s.Core)
+		if err != nil {
+			response.APIError(c, err)
+			return
+		}
 	}
 	if !matched {
 		response.APIError(c, errors.New("redaction.reveal.unauthorized", i18n.ERROR_UNAUTHORIZED, nil).Code(http.StatusUnauthorized))
