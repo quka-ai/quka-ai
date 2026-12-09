@@ -17,7 +17,9 @@ import (
 
 	"github.com/quka-ai/quka-ai/app/core"
 	"github.com/quka-ai/quka-ai/app/core/srv"
+	"github.com/quka-ai/quka-ai/pkg/mcp/redact"
 	"github.com/quka-ai/quka-ai/pkg/types"
+	"github.com/quka-ai/quka-ai/pkg/utils"
 )
 
 // Failing HTTP contracts for the reveal page API.
@@ -217,12 +219,28 @@ func attachMiniRedis(t *testing.T, c *core.Core) *miniredis.Miniredis {
 
 func revealGET(t *testing.T, w *httpWorld, accessToken, path string) *httptest.ResponseRecorder {
 	t.Helper()
+	return revealGETLogin(t, w, revealLoginHeaders{accessToken: accessToken}, path)
+}
+
+// revealLoginHeaders names the two login credentials the generic
+// middleware.Authorization accepts, in its order: X-Access-Token first, then
+// X-Authorization. An empty value means the header is not sent.
+type revealLoginHeaders struct {
+	accessToken string
+	authToken   string
+}
+
+func revealGETLogin(t *testing.T, w *httpWorld, login revealLoginHeaders, path string) *httptest.ResponseRecorder {
+	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, w.srv.URL+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if accessToken != "" {
-		req.Header.Set("X-Access-Token", accessToken)
+	if login.accessToken != "" {
+		req.Header.Set("X-Access-Token", login.accessToken)
+	}
+	if login.authToken != "" {
+		req.Header.Set("X-Authorization", login.authToken)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -438,4 +456,217 @@ func tamperToken(token string) string {
 		last = 'a'
 	}
 	return token[:len(token)-1] + string(last)
+}
+
+// Reveal login-header contracts, supplementary plan §4.4 / §8.1 (S1–S8).
+// The reveal route stays outside the login group so a bare session id is 404.
+// Inside the handler, after the bare-session check, the login credential is
+// resolved in the same order as middleware.Authorization:
+//   1. X-Access-Token present -> ParseAccessToken; an invalid or expired value
+//      is 401 and does NOT fall back to X-Authorization.
+//   2. X-Access-Token absent -> X-Authorization present -> ParseAuthToken
+//      (email/password login token kept in cache under user:token:{md5}).
+//   3. Neither -> 401.
+// Everything after the login step (reveal token, user match, exp, space
+// PermissionView, mapping) is unchanged.
+// On head 1f7fa51d the handler reads only X-Access-Token, so S1, S5, S6 and
+// the expired half of S8 are expected to fail with 401.
+
+type revealIssued struct {
+	token     string
+	sessionID string
+	payload   map[string]any
+}
+
+// issueRevealForViewer seeds a $hidden knowledge for viewer, reads it through
+// MCP get_knowledge and asks request_sensitive_reveal for a signed reveal url.
+func issueRevealForViewer(t *testing.T, w *httpWorld, knowledgeID string) revealIssued {
+	t.Helper()
+	w.seedKnowledge(knowledgeID, "viewer", types.DEFAULT_RESOURCE, "电话 $hidden["+revealSecret+"]", 0)
+	session := mcpSession(t, w, "token-viewer", httpSpace)
+	view := mustMCPTool(t, session, "get_knowledge", map[string]any{"id": knowledgeID})
+	content := mcpString(t, view, "content")
+	if strings.Contains(stripHiddenRefs(content), revealSecret) {
+		t.Fatalf("MCP get still returned plaintext, so no reveal token can be issued: %s", content)
+	}
+	refs := hiddenRefs(content)
+	if len(refs) != 1 {
+		t.Fatalf("MCP get refs = %#v, want one", refs)
+	}
+	sessionID := mcpString(t, view, "redaction_session_id")
+	revealed := mustMCPTool(t, session, revealToolName, map[string]any{
+		"redaction_session_id": sessionID,
+		"final_text":           "请查看 $hidden[ref:" + refs[0] + "]",
+	})
+	if mcpString(t, revealed, "status") != "reveal_available" {
+		t.Fatalf("status = %#v, want reveal_available", revealed["status"])
+	}
+	token := revealCredential(mcpString(t, revealed, "url"))
+	if token == "" || token == sessionID {
+		t.Fatalf("reveal url did not carry a signed token distinct from the session id %s", sessionID)
+	}
+	return revealIssued{token: token, sessionID: sessionID, payload: decryptRevealToken(t, w, token)}
+}
+
+// seedLoginToken stores an email/password login token the way the login flow
+// does, so middleware.ParseAuthToken accepts it from X-Authorization.
+func seedLoginToken(t *testing.T, w *httpWorld, loginToken, userID string) {
+	t.Helper()
+	raw, err := json.Marshal(types.UserTokenMeta{UserID: userID, Appid: httpAppID, ExpireAt: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.core.Cache().SetEx(context.Background(), "user:token:"+utils.MD5(loginToken), string(raw), 7*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func revealContent(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var envelope struct {
+		Data struct {
+			Content string `json:"content"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("reveal body is not the response envelope: %s", rec.Body.String())
+	}
+	return envelope.Data.Content
+}
+
+func assertNoRevealPlaintext(t *testing.T, label string, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if strings.Contains(rec.Body.String(), revealSecret) {
+		t.Fatalf("%s: reveal body exposed plaintext: %s", label, rec.Body.String())
+	}
+}
+
+func TestRevealLoginHeaders_S1_AuthHeaderOnlyOwnerWithViewSeesPlaintext(t *testing.T) {
+	w := newHTTPWorld(t)
+	attachMiniRedis(t, w.core)
+	issued := issueRevealForViewer(t, w, "k-s1")
+	seedLoginToken(t, w, "login-viewer", "viewer")
+
+	rec := revealGETLogin(t, w, revealLoginHeaders{authToken: "login-viewer"}, revealAPIPrefix+issued.token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("S1 only X-Authorization (owner, view) status %d, want 200. body: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(revealContent(t, rec), revealSecret) {
+		t.Fatalf("S1 data.content did not contain the plaintext: %s", rec.Body.String())
+	}
+}
+
+func TestRevealLoginHeaders_S2_AccessTokenOnlyOwnerWithViewSeesPlaintext(t *testing.T) {
+	w := newHTTPWorld(t)
+	attachMiniRedis(t, w.core)
+	issued := issueRevealForViewer(t, w, "k-s2")
+
+	rec := revealGETLogin(t, w, revealLoginHeaders{accessToken: "token-viewer"}, revealAPIPrefix+issued.token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("S2 only X-Access-Token (owner, view) status %d, want 200. body: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(revealContent(t, rec), revealSecret) {
+		t.Fatalf("S2 data.content did not contain the plaintext: %s", rec.Body.String())
+	}
+}
+
+func TestRevealLoginHeaders_S3_NoLoginHeaderIsUnauthorized(t *testing.T) {
+	w := newHTTPWorld(t)
+	attachMiniRedis(t, w.core)
+	issued := issueRevealForViewer(t, w, "k-s3")
+
+	rec := revealGETLogin(t, w, revealLoginHeaders{}, revealAPIPrefix+issued.token)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("S3 no login header status %d, want 401. body: %s", rec.Code, rec.Body.String())
+	}
+	assertNoRevealPlaintext(t, "S3", rec)
+}
+
+func TestRevealLoginHeaders_S4_BareSessionWithoutLoginIsNotUnauthorized(t *testing.T) {
+	w := newHTTPWorld(t)
+	attachMiniRedis(t, w.core)
+	issued := issueRevealForViewer(t, w, "k-s4")
+	if !redact.IsBareSessionCredential(issued.sessionID) {
+		t.Fatalf("issued redaction_session_id %q is not treated as a bare session credential", issued.sessionID)
+	}
+
+	rec := revealGETLogin(t, w, revealLoginHeaders{}, revealAPIPrefix+issued.sessionID)
+	if rec.Code != http.StatusNotFound && rec.Code != http.StatusForbidden {
+		t.Fatalf("S4 bare session id without login headers status %d, want 404 or 403 (never 401). body: %s", rec.Code, rec.Body.String())
+	}
+	assertNoRevealPlaintext(t, "S4", rec)
+}
+
+func TestRevealLoginHeaders_S5_AuthHeaderOtherUserWithViewIsForbidden(t *testing.T) {
+	w := newHTTPWorld(t)
+	attachMiniRedis(t, w.core)
+	issued := issueRevealForViewer(t, w, "k-s5")
+	seedLoginToken(t, w, "login-chief", "chief")
+
+	rec := revealGETLogin(t, w, revealLoginHeaders{authToken: "login-chief"}, revealAPIPrefix+issued.token)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("S5 only X-Authorization (another user with view) status %d, want 403. body: %s", rec.Code, rec.Body.String())
+	}
+	assertNoRevealPlaintext(t, "S5", rec)
+}
+
+func TestRevealLoginHeaders_S6_AuthHeaderOwnerWithoutViewIsForbidden(t *testing.T) {
+	w := newHTTPWorld(t)
+	attachMiniRedis(t, w.core)
+	issued := issueRevealForViewer(t, w, "k-s6")
+	seedLoginToken(t, w, "login-viewer", "viewer")
+	w.members.setRole("viewer", httpSpace, srv.RoleMember)
+
+	rec := revealGETLogin(t, w, revealLoginHeaders{authToken: "login-viewer"}, revealAPIPrefix+issued.token)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("S6 only X-Authorization (owner, no view) status %d, want 403. body: %s", rec.Code, rec.Body.String())
+	}
+	assertNoRevealPlaintext(t, "S6", rec)
+}
+
+func TestRevealLoginHeaders_S7_InvalidAccessTokenDoesNotFallBackToAuthHeader(t *testing.T) {
+	w := newHTTPWorld(t)
+	attachMiniRedis(t, w.core)
+	issued := issueRevealForViewer(t, w, "k-s7")
+	seedLoginToken(t, w, "login-viewer", "viewer")
+	tokens, ok := w.core.Store().AccessTokenStore().(*httpTokens)
+	if !ok {
+		t.Fatal("access token store is not the contract fake")
+	}
+	tokens.put(&types.AccessToken{Appid: httpAppID, UserID: "viewer", Token: "token-viewer-expired", ExpiresAt: time.Now().Add(-time.Hour).Unix()})
+
+	for _, access := range []string{"token-does-not-exist", "token-viewer-expired"} {
+		t.Run(access, func(t *testing.T) {
+			rec := revealGETLogin(t, w, revealLoginHeaders{accessToken: access, authToken: "login-viewer"}, revealAPIPrefix+issued.token)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("S7 X-Access-Token %q + valid X-Authorization status %d, want 401 without fallback. body: %s", access, rec.Code, rec.Body.String())
+			}
+			assertNoRevealPlaintext(t, "S7", rec)
+		})
+	}
+}
+
+func TestRevealLoginHeaders_S8_AuthHeaderExpiredOrTamperedRevealToken(t *testing.T) {
+	w := newHTTPWorld(t)
+	attachMiniRedis(t, w.core)
+	issued := issueRevealForViewer(t, w, "k-s8")
+	seedLoginToken(t, w, "login-viewer", "viewer")
+	login := revealLoginHeaders{authToken: "login-viewer"}
+
+	t.Run("expired", func(t *testing.T) {
+		expired := resealRevealToken(t, w, issued.payload, time.Now().Add(-time.Minute).Unix())
+		rec := revealGETLogin(t, w, login, revealAPIPrefix+expired)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("S8 only X-Authorization, expired reveal token status %d, want 403. body: %s", rec.Code, rec.Body.String())
+		}
+		assertNoRevealPlaintext(t, "S8 expired", rec)
+	})
+
+	t.Run("tampered", func(t *testing.T) {
+		rec := revealGETLogin(t, w, login, revealAPIPrefix+tamperToken(issued.token))
+		if rec.Code != http.StatusForbidden && rec.Code != http.StatusUnauthorized {
+			t.Fatalf("S8 only X-Authorization, tampered reveal token status %d, want 401 or 403. body: %s", rec.Code, rec.Body.String())
+		}
+		assertNoRevealPlaintext(t, "S8 tampered", rec)
+	})
 }
