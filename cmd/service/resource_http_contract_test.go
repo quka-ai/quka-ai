@@ -384,6 +384,7 @@ type httpWorld struct {
 	resources *httpResources
 	chunks    *httpChunks
 	memories  *httpMemories
+	members   *httpMembers
 }
 
 func newHTTPWorld(t *testing.T) *httpWorld {
@@ -429,7 +430,7 @@ func newHTTPWorld(t *testing.T) *httpWorld {
 	setupHttpRouter(&handler.HttpSrv{Core: c, Engine: engine})
 	server := httptest.NewServer(engine)
 	t.Cleanup(server.Close)
-	w := &httpWorld{t: t, core: c, srv: server, knowledge: knowledge, vectors: vectors, resources: resources, chunks: chunks, memories: memories}
+	w := &httpWorld{t: t, core: c, srv: server, knowledge: knowledge, vectors: vectors, resources: resources, chunks: chunks, memories: memories, members: members}
 	for _, actor := range []struct{ id, role string }{
 		{"chief", srv.RoleChief},
 		{"admin", srv.RoleAdmin},

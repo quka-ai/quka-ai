@@ -12,6 +12,7 @@ import (
 	"github.com/quka-ai/quka-ai/app/core"
 	v1 "github.com/quka-ai/quka-ai/app/logic/v1"
 	"github.com/quka-ai/quka-ai/pkg/mcp/auth"
+	"github.com/quka-ai/quka-ai/pkg/mcp/redact"
 	"github.com/quka-ai/quka-ai/pkg/types"
 	"github.com/quka-ai/quka-ai/pkg/utils/editorjs"
 )
@@ -123,6 +124,10 @@ type GetKnowledgeOutput struct {
 	Tags        []string `json:"tags,omitempty"`
 	CreatedAt   int64    `json:"created_at"`
 	UpdatedAt   int64    `json:"updated_at"`
+	// Redaction fields are set only when author $hidden[plaintext] was replaced.
+	RedactionSessionID string `json:"redaction_session_id,omitempty"`
+	RedactionOccurred  bool   `json:"redaction_occurred,omitempty"`
+	RedactionCount     int    `json:"redaction_count,omitempty"`
 }
 
 // GetKnowledgeHandler 处理获取知识请求
@@ -196,14 +201,23 @@ func (h *GetKnowledgeHandler) Handle(
 		knowledge.Content = types.KnowledgeContent(editorjs.ConvertBlockNoteBlocksToMarkdown(blocks))
 	}
 
+	redacted, err := redact.Apply(ctx, h.core, userCtx.User, userCtx.Field("space_id"), string(knowledge.Content))
+	if err != nil {
+		slog.Error("mcp get_knowledge redaction failed", slog.String("knowledge_id", knowledge.ID), slog.String("reason", "redaction"))
+		return nil, GetKnowledgeOutput{}, err
+	}
+
 	// 构建输出
 	output := GetKnowledgeOutput{
-		ID:          knowledge.ID,
-		Content:     string(knowledge.Content),
-		ContentType: string(knowledge.ContentType),
-		Kind:        knowledge.Kind.String(),
-		CreatedAt:   knowledge.CreatedAt,
-		UpdatedAt:   knowledge.UpdatedAt,
+		ID:                 knowledge.ID,
+		Content:            redacted.Content,
+		ContentType:        string(knowledge.ContentType),
+		Kind:               knowledge.Kind.String(),
+		CreatedAt:          knowledge.CreatedAt,
+		UpdatedAt:          knowledge.UpdatedAt,
+		RedactionSessionID: redacted.SessionID,
+		RedactionOccurred:  redacted.Occurred,
+		RedactionCount:     redacted.Count,
 	}
 
 	// 格式化内容用于显示
@@ -212,7 +226,7 @@ func (h *GetKnowledgeHandler) Handle(
 		knowledge.ID,
 		knowledge.Kind.String(),
 		formatTimestamp(knowledge.CreatedAt),
-		string(knowledge.Content),
+		redacted.Content,
 	)
 
 	return &mcp.CallToolResult{
@@ -246,6 +260,6 @@ func RegisterGetKnowledgeTool(server *mcp.Server, core *core.Core) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_knowledge",
-		Description: "Retrieve a knowledge entry by its ID. Returns the full content and metadata of the knowledge.",
+		Description: "Retrieve a knowledge entry by its ID. Returns the full content and metadata of the knowledge. Author $hidden[text] markers are replaced with $hidden[ref:...] before the response is sent. When redaction_session_id is present, call request_sensitive_reveal with the final answer. Do not try to restore the hidden text.",
 	}, handler.Handle)
 }

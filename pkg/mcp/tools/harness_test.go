@@ -514,8 +514,10 @@ func setUnexported(target any, name string, value any) {
 }
 
 type fixturePlugin struct {
-	appid string
-	key   string
+	appid                 string
+	key                   string
+	copyKnowledgeIntoDocs bool
+	rerankKeepsAll        bool
 }
 
 func (p *fixturePlugin) Name() string             { return "contract" }
@@ -552,10 +554,28 @@ func (p *fixturePlugin) DecryptData(data []byte) ([]byte, error) {
 	return utils.DecryptCFB(data, []byte(p.key))
 }
 func (p *fixturePlugin) DeleteSpace(context.Context, string) error { return nil }
-func (p *fixturePlugin) Rerank(string, []*types.Knowledge) ([]*types.Knowledge, *ai.Usage, error) {
+func (p *fixturePlugin) Rerank(_ string, knowledges []*types.Knowledge) ([]*types.Knowledge, *ai.Usage, error) {
+	if p.rerankKeepsAll {
+		return knowledges, nil, nil
+	}
 	return nil, nil, nil
 }
-func (p *fixturePlugin) AppendKnowledgeContentToDocs(docs []*types.PassageInfo, _ []*types.Knowledge) ([]*types.PassageInfo, error) {
+func (p *fixturePlugin) AppendKnowledgeContentToDocs(docs []*types.PassageInfo, knowledges []*types.Knowledge) ([]*types.PassageInfo, error) {
+	if !p.copyKnowledgeIntoDocs {
+		return docs, nil
+	}
+	for _, knowledge := range knowledges {
+		if knowledge == nil {
+			continue
+		}
+		docs = append(docs, &types.PassageInfo{
+			ID:       knowledge.ID,
+			Title:    knowledge.Title,
+			Content:  knowledge.Content.String(),
+			Resource: knowledge.Resource,
+			DateTime: knowledge.MaybeDate,
+		})
+	}
 	return docs, nil
 }
 
@@ -817,6 +837,7 @@ type memVectors struct {
 	rows       map[string]string
 	resourceOf map[string]string
 	writes     int
+	scripted   []types.QueryResult
 }
 
 func newMemVectors() *memVectors {
@@ -914,7 +935,18 @@ func (s *memVectors) DeleteByResource(_ context.Context, spaceID, resource strin
 func (s *memVectors) ListVectors(context.Context, types.GetVectorsOptions, uint64, uint64) ([]types.Vector, error) {
 	return nil, nil
 }
+func (s *memVectors) scriptQuery(hits []types.QueryResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scripted = append([]types.QueryResult(nil), hits...)
+}
+
 func (s *memVectors) Query(context.Context, types.GetVectorsOptions, pgvector.Vector, uint64) ([]types.QueryResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.scripted != nil {
+		return append([]types.QueryResult(nil), s.scripted...), nil
+	}
 	return nil, nil
 }
 

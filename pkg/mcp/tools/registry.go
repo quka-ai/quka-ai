@@ -19,6 +19,9 @@ func RegisterTools(server *mcp.Server, core *core.Core) {
 	// 注册 update_knowledge 工具
 	RegisterUpdateKnowledgeTool(server, core)
 
+	// 注册 request_sensitive_reveal 工具
+	RegisterRequestSensitiveRevealTool(server, core)
+
 	// 注册 resource 工具
 	RegisterResourceTools(server, core)
 }
