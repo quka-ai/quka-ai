@@ -1,6 +1,8 @@
 // Package redact replaces author $hidden[plaintext] markers on MCP read
 // responses with $hidden[ref:<opaque>] and keeps the plaintext only in Redis,
-// encrypted with EncryptData.
+// encrypted with EncryptData. A reveal hit stores the agent's final_text in
+// that same sealed payload. The reveal page substitutes this session's refs
+// back into that text.
 package redact
 
 import (
@@ -75,9 +77,10 @@ type Decision struct {
 }
 
 type sessionPayload struct {
-	UserID  string            `json:"user_id"`
-	SpaceID string            `json:"space_id"`
-	Refs    map[string]string `json:"refs"`
+	UserID    string            `json:"user_id"`
+	SpaceID   string            `json:"space_id"`
+	Refs      map[string]string `json:"refs"`
+	FinalText string            `json:"final_text,omitempty"`
 }
 
 type revealCredential struct {
@@ -152,6 +155,14 @@ func Decide(ctx context.Context, app *core.Core, userID, spaceID, sessionID, fin
 		)
 		return Decision{Status: statusNoHit, Message: "The final text does not include a hidden ref from this session."}, nil
 	}
+	payload.FinalText = finalText
+	if err := saveFinalText(ctx, app, sessionID, payload); err != nil {
+		if errors.Is(err, errNotFound) {
+			return Decision{Status: statusSessionExpired, Message: "The redaction session is missing or expired."}, nil
+		}
+		slog.Error("mcp reveal save failed", slog.String("redaction_session_id", sessionID), slog.String("reason", "store"))
+		return Decision{}, ErrStore
+	}
 	token, err := SignRevealToken(app, userID, spaceID, sessionID, time.Now().Add(RevealTokenTTL))
 	if err != nil {
 		slog.Error("mcp reveal token failed", slog.String("redaction_session_id", sessionID), slog.String("reason", "encrypt"))
@@ -205,20 +216,37 @@ func OpenRevealToken(app *core.Core, token string) (userID, spaceID, sessionID s
 	return cred.UserID, cred.SpaceID, cred.RedactionSessionID, cred.Exp, nil
 }
 
-// Plaintext joins the session's hidden values for the logged-in reveal page.
+// Plaintext restores the final_text saved for this session. Each of this
+// session's $hidden[ref:…] markers is replaced by the secret itself. Refs
+// from another session, and every other character, stay as they are. A
+// legacy session with no saved final_text cannot be opened: the result is
+// empty and callers must not fall back to listing secrets.
 func Plaintext(ctx context.Context, app *core.Core, sessionID string) (string, error) {
 	payload, err := load(ctx, app, sessionID)
 	if err != nil {
 		return "", err
 	}
-	parts := make([]string, 0, len(payload.Refs))
-	for _, plain := range payload.Refs {
-		if plain == "" {
-			continue
-		}
-		parts = append(parts, plain)
+	if payload.FinalText == "" {
+		return "", nil
 	}
-	return strings.Join(parts, "\n"), nil
+	return restoreFinalText(payload.FinalText, payload.Refs), nil
+}
+
+func restoreFinalText(finalText string, refs map[string]string) string {
+	if len(refs) == 0 {
+		return finalText
+	}
+	return refInText.ReplaceAllStringFunc(finalText, func(match string) string {
+		parts := refInText.FindStringSubmatch(match)
+		if len(parts) != 2 {
+			return match
+		}
+		plain, ok := refs[parts[1]]
+		if !ok {
+			return match
+		}
+		return plain
+	})
 }
 
 // IsBareSessionCredential reports a path segment that is a session id rather
@@ -288,7 +316,56 @@ func save(ctx context.Context, app *core.Core, userID, spaceID string, refs map[
 	if err != nil {
 		return "", ErrStore
 	}
-	raw, err := json.Marshal(sessionPayload{UserID: userID, SpaceID: spaceID, Refs: refs})
+	stored, err := sealSession(app, sessionPayload{UserID: userID, SpaceID: spaceID, Refs: refs})
+	if err != nil {
+		return "", err
+	}
+	if err := client.Set(ctx, keyPrefix+sessionID, stored, MappingTTL).Err(); err != nil {
+		return "", ErrStore
+	}
+	return sessionID, nil
+}
+
+// saveFinalText writes this hit's final_text into the existing sealed session.
+// The Redis write is SET with KEEPTTL and XX, so the original mapping lifetime
+// is kept and an already-expired key is not recreated. A failed SET returns
+// ErrStore and the caller must not issue a reveal URL.
+func saveFinalText(ctx context.Context, app *core.Core, sessionID string, payload sessionPayload) error {
+	client := app.Redis()
+	if client == nil {
+		return ErrStore
+	}
+	key := keyPrefix + sessionID
+	ttl, err := client.PTTL(ctx, key).Result()
+	if err != nil {
+		return ErrStore
+	}
+	// PTTL: -2 missing, -1 persistent, otherwise remaining time.
+	// -1 equals redis.KeepTTL numerically; here it is only a read sentinel.
+	switch ttl {
+	case time.Duration(-2), 0:
+		return errNotFound
+	default:
+		if ttl < 0 && ttl != time.Duration(-1) {
+			return ErrStore
+		}
+	}
+	stored, err := sealSession(app, payload)
+	if err != nil {
+		return err
+	}
+	written, err := client.SetXX(ctx, key, stored, redis.KeepTTL).Result()
+	if err != nil {
+		return ErrStore
+	}
+	if !written {
+		return errNotFound
+	}
+	return nil
+}
+
+func sealSession(app *core.Core, payload sessionPayload) (string, error) {
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return "", ErrStore
 	}
@@ -298,15 +375,12 @@ func save(ctx context.Context, app *core.Core, userID, spaceID string, refs map[
 	}
 	// Refuse to persist a value that still contains a hidden plaintext.
 	stored := string(sealed)
-	for _, plain := range refs {
+	for _, plain := range payload.Refs {
 		if plain != "" && strings.Contains(stored, plain) {
 			return "", ErrStore
 		}
 	}
-	if err := client.Set(ctx, keyPrefix+sessionID, stored, MappingTTL).Err(); err != nil {
-		return "", ErrStore
-	}
-	return sessionID, nil
+	return stored, nil
 }
 
 func load(ctx context.Context, app *core.Core, sessionID string) (sessionPayload, error) {
